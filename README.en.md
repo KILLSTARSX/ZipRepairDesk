@@ -2,80 +2,80 @@
 
 [简体中文](README.md)
 
-Some downloads have a ZIP, RAR, or 7Z archive appended to an MP4 while keeping the `.mp4` extension. A media player can still read the video, but an archive tool may not recognize the file.
+Some downloads have a ZIP, RAR or 7Z archive tacked onto the end of an MP4 while keeping the `.mp4` extension. Your player plays it fine; your archive tool says it isn't an archive.
 
-Zip Repair Desk walks the MP4 box structure to find the join, then extracts the appended archive without changing the source file.
+The reason is simple. The player only reads the MP4 boxes at the front, while the archive tool looks for an archive signature at the start of the file, and the two never meet. Zip Repair Desk follows the MP4 box structure to where the video really ends, cuts out the archive behind it and saves it as a file of its own. The source file is left untouched.
 
 ![English interface](preview-en.png)
 
 ## Supported formats
 
-| Format | Handling |
+| Format | What happens |
 | --- | --- |
-| ZIP / ZIP64 (including WinZip AES encryption) | Detect and extract |
-| 7Z | Validate the structure, then extract |
-| RAR5 | Validate the structure, then extract |
-| RAR4 | Detect only; no automatic rewriting |
-| CAB / ISO / GZIP / BZIP2 / XZ / ZSTD / TAR / ACE / ARJ / LZH | Detect only |
-| MP4 / MKV / AVI / FLV / ASF / MPEG | Identify as video, not an archive |
+| ZIP / ZIP64 (including WinZip AES encryption) | Detected and extracted |
+| 7Z | Structure checked, then extracted |
+| RAR5 | Structure checked, then extracted |
+| RAR4 | Detected only, not rewritten (there is no structural check for it) |
+| CAB / ISO / GZIP / BZIP2 / XZ / ZSTD / TAR / ACE / ARJ / LZH | Detected only |
+| MP4 / MKV / AVI / FLV / ASF / MPEG | Treated as video and reported as not an archive |
 
-## Features
+## What it does
 
-- Drag and drop files or folders for batch processing, with cancellation support.
-- Save beside each source file or in one output folder. Existing files are never overwritten.
-- Optionally remove trailing data after the archive.
-- Light and dark themes, Chinese and English interfaces; follows the system on first launch.
-- Native Win32 + C++17, approximately 235 KB, with no separate runtime required.
+- Drop in files or whole folders and process them as a batch in the background. You can cancel at any time.
+- Output goes next to each source file, or into one folder you pick. Name clashes get a suffix; existing files are never overwritten.
+- Optional: strip extra data left after the end of the archive.
+- Light and dark themes, Chinese and English interfaces. The first launch follows your system settings.
+- Native Win32, written in C++17. One executable, about 235 KB, with no runtime to install.
 
-## Usage
+## How to use
 
-1. Run `ZipRepairDesk.exe`. Administrator rights are not required.
+1. Run `ZipRepairDesk.exe`. No administrator rights needed.
 2. Drop files or folders into the window, or click **Add files**.
-3. Check that the items are marked **Ready**, then click **Start batch**.
-4. Click **Open output** when processing finishes.
+3. Check that the items say **Ready**, then click **Start batch**.
+4. When it's done, click **Open output**.
 
-Plain videos, valid ZIP files, and detection-only formats are marked **Video**, **Nothing to do**, or **Unsupported**. No extra copies are created for them.
+Plain videos, healthy ZIP files and detection-only formats show up as **Video**, **Nothing to do** or **Unsupported**. No extra copies are made for them.
 
-### Windows security prompt after downloading
+### Security warning after downloading
 
-An EXE downloaded through a browser or messaging app may carry a Mark of the Web, so Windows can show an **Open File - Security Warning** once. This is unrelated to UAC elevation. The publisher should be **KILL-STAR SX**.
+An EXE downloaded through a browser or a chat app may carry the "came from the Internet" mark, and Windows will show an **Open File - Security Warning** once. This has nothing to do with UAC or administrator rights. The publisher should be **KILL-STAR SX**.
 
-Right-click the file, open **Properties**, and select **Unblock**, or run:
+To remove the mark, right-click the file, open **Properties** and check **Unblock**, or run this in PowerShell:
 
 ```powershell
 Unblock-File .\ZipRepairDesk.exe
 ```
 
-Local builds and files signed with `sign.ps1` have this marker removed automatically.
+Files built from source and files signed with `sign.ps1` on this machine have the mark cleared automatically.
 
-## Build from source
+## Building from source
 
-Install a MinGW-w64 toolchain (`g++`, `windres`, and `objcopy`), such as [w64devkit](https://github.com/skeeto/w64devkit). In PowerShell 5 or later:
+You need a MinGW-w64 toolchain (`g++`, `windres`, `objcopy`); w64devkit works. Run this in PowerShell 5 or later:
 
 ```powershell
-# Omit -Toolchain when the toolchain is on PATH or W64DEVKIT is set
+# Skip -Toolchain if the toolchain is on PATH or W64DEVKIT is set
 .\build.ps1 -Toolchain C:\path\to\w64devkit
 ```
 
-The executable is written to `dist\ZipRepairDesk.exe`. Add `-WithCli` to build the command-line version as well.
+The output is `dist\ZipRepairDesk.exe`. Add `-WithCli` to build the command-line version as well.
 
-The build uses `-Oz`, section garbage collection, and static linking. `objcopy` anchors the resource section so `--gc-sections` does not discard it.
+The compiler flags are `-Oz`, section garbage collection and static linking. The resource section is kept by an anchor symbol that `objcopy` adds; without it, `--gc-sections` would throw the section away.
 
 ## Code signing and certificates
 
-Release binaries are signed with the KILL-STAR SX code-signing certificate using SHA256. The certificate chain is shared with Jpg-Raw-Pair-Cleaner:
+Release binaries are signed with the KILL-STAR SX code-signing certificate (SHA256). It is the same certificate setup as Jpg-Raw-Pair-Cleaner:
 
-- Root certificate: `certs\KILL-STAR SX Root CA.cer`. Install it under the current user's **Trusted Root Certification Authorities**.
-- Leaf certificate: CN=KILL-STAR SX, issued by that root. Development machines can also install it under **Trusted Publishers**.
-- The same certificate pair can sign all KILL-STAR SX software. Install the root certificate once per Windows user.
+- Root: `certs\KILL-STAR SX Root CA.cer`. Install it for the current user under **Trusted Root Certification Authorities**.
+- Leaf: CN=KILL-STAR SX, issued by that root. On a development machine it can also go under **Trusted Publishers**.
+- One certificate pair signs every KILL-STAR SX program. The root only has to be installed once per user on each machine.
 
-See [certs/README.txt](certs/README.txt) for installation steps. After rebuilding, sign with your local certificate:
+Installation steps are in [certs/README.txt](certs/README.txt). After rebuilding, sign the new binary with your local certificate:
 
 ```powershell
 .\sign.ps1 -Thumbprint <certificate-thumbprint>
 ```
 
-The script uses SHA256 and verifies `Status -eq "Valid"`. Re-sign after every build. Signing identifies the publisher, but does not guarantee that SmartScreen or antivirus software will allow the file.
+The script uses SHA256 and checks `Status -eq "Valid"`. Sign again after every rebuild. A signature says who published the file; it does not guarantee that SmartScreen or antivirus software will let it through.
 
 ## Tests
 

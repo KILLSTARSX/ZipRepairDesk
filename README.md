@@ -2,9 +2,9 @@
 
 [English](README.en.md)
 
-有些资源把 ZIP、RAR 或 7Z 接在 MP4 后面，再保留 `.mp4` 后缀。播放器还能读视频，解压软件却未必认得出。
+有些资源把 ZIP、RAR 或 7Z 接在 MP4 后面，后缀却还留着 `.mp4`。播放器照常能放，解压软件打开却提示不是压缩包。
 
-这个工具按 MP4 容器结构找到拼接位置，把后面的压缩包完整切出来。源文件不会被改动。
+原因不复杂：播放器只看前面的 MP4 盒子，解压软件从文件头找压缩包签名，两边对不上。这个工具顺着 MP4 的盒子结构找到视频真正结束的位置，把后面的压缩包切出来另存成文件。源文件不做改动。
 
 ![中文界面](preview.png)
 
@@ -12,70 +12,70 @@
 
 | 格式 | 处理方式 |
 | --- | --- |
-| ZIP / ZIP64（含 WinZip AES 加密） | 识别并切片修复 |
-| 7Z | 校验结构后切片修复 |
-| RAR5 | 校验结构后切片修复 |
-| RAR4 | 只识别，不自动改写 |
+| ZIP / ZIP64（含 WinZip AES 加密） | 识别并切出 |
+| 7Z | 校验结构后切出 |
+| RAR5 | 校验结构后切出 |
+| RAR4 | 只识别，不自动改写（没有结构校验） |
 | CAB / ISO / GZIP / BZIP2 / XZ / ZSTD / TAR / ACE / ARJ / LZH | 只识别 |
-| MP4 / MKV / AVI / FLV / ASF / MPEG | 识别为视频，提示并非压缩包 |
+| MP4 / MKV / AVI / FLV / ASF / MPEG | 认作视频，提示并非压缩包 |
 
-## 功能
+## 能做什么
 
-- 批量拖放文件或文件夹，后台处理，可随时取消。
-- 输出到源文件旁边或统一目录；同名文件自动加后缀，不覆盖已有文件。
-- 可选清理压缩包末尾的多余数据。
-- 浅色 / 深色主题，中文 / 英文界面；首次启动跟随系统设置。
-- 原生 Win32 + C++17，单文件约 235 KB，无需另装运行时。
+- 文件或整个文件夹拖进来就能批量处理，后台跑，随时可以取消。
+- 输出放在源文件旁边，也可以统一放进指定目录。重名自动加后缀，不覆盖已有文件。
+- 可选：清掉压缩包末尾多余的数据。
+- 浅色 / 深色主题，中文 / 英文界面，首次启动跟随系统设置。
+- 原生 Win32，C++17 编写；单个 exe 约 235 KB，不用另装运行时。
 
-## 使用方法
+## 怎么用
 
 1. 双击 `ZipRepairDesk.exe`，不需要管理员权限。
 2. 把文件或文件夹拖进窗口，也可以点“添加文件”。
-3. 确认状态为“待处理”，点“开始批量转换”。
-4. 完成后点“打开输出位置”。
+3. 确认状态是“待处理”，点“开始批量转换”。
+4. 处理完点“打开输出位置”。
 
-普通视频、无需修复的 ZIP 和仅支持识别的格式，分别显示“视频文件”“无需转换”“暂不支持”，不会生成多余副本。
+拖进去的是普通视频、完好的 ZIP，或者只能识别的格式，状态会分别显示“视频文件”“无需转换”“暂不支持”，不会生成多余副本。
 
 ### 下载后出现安全提示
 
-浏览器或聊天软件下载的 EXE 可能带有“来自 Internet”标记，Windows 因此会显示一次“打开文件 - 安全警告”。这与 UAC 管理员权限无关，发行商应显示为 **KILL-STAR SX**。
+浏览器或聊天软件下载的 EXE 可能带着“来自 Internet”标记，Windows 会因此弹一次“打开文件 - 安全警告”。这和 UAC 管理员权限没有关系，发布者应显示为 **KILL-STAR SX**。
 
-可以右键文件，打开“属性”并选择“解除锁定”，也可以在 PowerShell 中执行：
+想去掉这个标记，可以右键文件，打开“属性”勾选“解除锁定”，或者在 PowerShell 里执行：
 
 ```powershell
 Unblock-File .\ZipRepairDesk.exe
 ```
 
-源码构建和 `sign.ps1` 签名后的本机文件会自动清除这个标记。
+从源码构建的文件，以及用 `sign.ps1` 签过名的本机文件，会自动清除这个标记。
 
 ## 从源码构建
 
-准备 MinGW-w64 工具链（`g++`、`windres`、`objcopy`），例如 [w64devkit](https://github.com/skeeto/w64devkit)。在 PowerShell 5 或更高版本中运行：
+需要 MinGW-w64 工具链（`g++`、`windres`、`objcopy`），w64devkit 就可以。在 PowerShell 5 或更高版本里运行：
 
 ```powershell
-# 工具链已加入 PATH，或设置过 W64DEVKIT 时，可省略 -Toolchain
+# 工具链在 PATH 里，或设置过 W64DEVKIT 时，可以省略 -Toolchain
 .\build.ps1 -Toolchain C:\path\to\w64devkit
 ```
 
-产物位于 `dist\ZipRepairDesk.exe`。加 `-WithCli` 会额外构建命令行版。
+生成的文件在 `dist\ZipRepairDesk.exe`。加 `-WithCli` 会再编一个命令行版。
 
-构建使用 `-Oz`、段回收和静态链接；资源节通过 `objcopy` 锚定，避免被 `--gc-sections` 回收。
+编译用了 `-Oz`、段回收和静态链接。资源节靠 `objcopy` 加锚点留住，否则会被 `--gc-sections` 回收掉。
 
 ## 代码签名与证书
 
-发布包使用 KILL-STAR SX 代码签名证书（SHA256），证书体系与 Jpg-Raw-Pair-Cleaner 相同：
+发布包用 KILL-STAR SX 代码签名证书（SHA256）签名，证书体系和 Jpg-Raw-Pair-Cleaner 是同一套：
 
-- 根证书：`certs\KILL-STAR SX Root CA.cer`，安装到当前用户的“受信任的根证书颁发机构”。
-- 叶证书：CN=KILL-STAR SX，由上述根证书签发；开发机可安装到“受信任的发布者”。
-- 同一套证书可用于所有 KILL-STAR SX 软件，每台电脑、每个用户安装一次根证书即可。
+- 根证书：`certs\KILL-STAR SX Root CA.cer`，装在当前用户的“受信任的根证书颁发机构”下。
+- 叶证书：CN=KILL-STAR SX，由上面这个根证书签发。开发机可以把它装进“受信任的发布者”。
+- 这一套证书能签所有 KILL-STAR SX 软件，每台电脑上的每个用户装一次根证书就行。
 
-安装步骤见 [certs/README.txt](certs/README.txt)。重新构建后，用本机证书签名：
+安装步骤在 [certs/README.txt](certs/README.txt)。重新构建后，用本机证书签名：
 
 ```powershell
 .\sign.ps1 -Thumbprint <证书指纹>
 ```
 
-脚本使用 SHA256，并检查 `Status -eq "Valid"`。每次重新构建都要重新签名。签名可以标明发布者，但不能保证 SmartScreen 或杀毒软件一定放行。
+脚本用 SHA256，并检查 `Status -eq "Valid"`。每次重新构建都要重新签名。签名只能标明发布者是谁，SmartScreen 或杀毒软件放不放行，它保证不了。
 
 ## 测试
 

@@ -47,7 +47,13 @@ if (-not $?) { throw "Build step failed." }
 $outputs = @("dist\ZipRepairDesk.exe")
 if ($WithCli) { $outputs += "dist\ZipRepairDesk-CLI.exe" }
 
-foreach ($file in $outputs) { Unblock-File -Path $file -ErrorAction SilentlyContinue }
+# Clear the network mark and drop any inherited Low integrity label. A Low-integrity exe
+# makes Windows show a security warning on launch and blocks registry writes.
+foreach ($file in $outputs) {
+  Unblock-File -Path $file -ErrorAction SilentlyContinue
+  & icacls.exe $file /setintegritylevel Medium | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Failed to set Medium integrity on $file" }
+}
 if ($Sign) {
   if (-not $CertThumbprint) {
     throw "Pass -CertThumbprint <sha1> or set CODESIGN_THUMBPRINT to sign the build."

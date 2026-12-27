@@ -40,17 +40,24 @@ The reason is simple. The player only reads the MP4 boxes at the front, while th
 
 Plain videos, healthy ZIP files and detection-only formats show up as **Video**, **Nothing to do** or **Unsupported**. No extra copies are made for them. The original is deleted only when a new archive was actually produced and passed verification; untouched archives, plain videos, failed conversions and cancelled files are always kept.
 
-### Security warning after downloading
+### Security warning on launch
 
-An EXE downloaded through a browser or a chat app may carry the "came from the Internet" mark, and Windows will show an **Open File - Security Warning** once. This has nothing to do with UAC or administrator rights. The publisher should be **KILL-STAR SX**.
+Check the **Publisher** field first. If it says **KILL-STAR SX**, the signature is working and the warning is not about the certificate; "Unknown publisher" means the root certificate still needs installing, as described in [certs/README.txt](certs/README.txt).
 
-To remove the mark, right-click the file, open **Properties** and check **Unblock**, or run this in PowerShell:
+If the publisher is recognized and Windows still shows **Open File - Security Warning**, it is usually one of these two things:
+
+- **The file carries the "came from the Internet" mark.** EXE files downloaded through a browser or a chat app get it. Right-click the file, open **Properties** and check **Unblock**, or run `Unblock-File .\ZipRepairDesk.exe` in PowerShell.
+- **The file has a Low integrity label.** An EXE built or copied from a folder with that label is treated as untrusted even when it has no network mark and its signature is valid. Windows then warns on every launch and blocks registry writes from the program. `build.ps1` and `sign.ps1` now set their outputs to Medium integrity. To repair one file by hand:
 
 ```powershell
-Unblock-File .\ZipRepairDesk.exe
+icacls .\dist\ZipRepairDesk.exe /setintegritylevel Medium
 ```
 
-Files built from source and files signed with `sign.ps1` on this machine have the mark cleared automatically.
+If the whole project tree is affected, run this once from the project root:
+
+```powershell
+icacls . /setintegritylevel "(OI)(CI)M" /T /C
+```
 
 ## Building from source
 

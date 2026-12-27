@@ -11,7 +11,10 @@ $Certificate = Get-ChildItem Cert:\CurrentUser\My |
 if (-not $Certificate) { throw "Code-signing certificate with private key not found: $Thumbprint" }
 $Result = Set-AuthenticodeSignature -FilePath $Path -Certificate $Certificate -HashAlgorithm SHA256
 if ($Result.Status -ne "Valid") { throw "Authenticode signing failed: $($Result.Status) $($Result.StatusMessage)" }
+# A Low-integrity label also triggers the launch warning, so normalize it explicitly.
 Unblock-File -Path $Path
+& icacls.exe $Path /setintegritylevel Medium | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Failed to set Medium integrity on $Path" }
 $File = Get-Item $Path
 [PSCustomObject]@{
   File = $File.FullName

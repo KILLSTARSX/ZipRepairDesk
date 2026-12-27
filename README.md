@@ -40,17 +40,24 @@
 
 拖进去的是普通视频、完好的 ZIP，或者只能识别的格式，状态会分别显示“视频文件”“无需转换”“暂不支持”，不会生成多余副本。只有真正切出了新压缩包并且校验通过，原文件才会被删除；无需转换的压缩包、纯视频、转换失败或被取消的文件都会原样保留。
 
-### 下载后出现安全提示
+### 打开时出现安全警告
 
-浏览器或聊天软件下载的 EXE 可能带着“来自 Internet”标记，Windows 会因此弹一次“打开文件 - 安全警告”。这和 UAC 管理员权限没有关系，发布者应显示为 **KILL-STAR SX**。
+先看“发行商”一栏。显示 **KILL-STAR SX** 说明签名已经生效，警告和证书无关；显示“未知发布者”才需要按 [certs/README.txt](certs/README.txt) 安装根证书。
 
-想去掉这个标记，可以右键文件，打开“属性”勾选“解除锁定”，或者在 PowerShell 里执行：
+发布者已经识别出来、仍然弹“打开文件 - 安全警告”，通常是下面两种情况之一：
+
+- **文件带着“来自 Internet”标记。** 浏览器或聊天软件下载的 EXE 会有这个标记。右键文件，打开“属性”勾选“解除锁定”，或者在 PowerShell 里执行 `Unblock-File .\ZipRepairDesk.exe`。
+- **文件只有低完整性级别。** 从带低完整性标签的目录里构建或复制出来的 EXE，即使没有网络标记、签名也有效，Windows 仍会把它当成不受信任的程序，每次打开都弹警告；程序写注册表也会被拒绝。`build.ps1` 和 `sign.ps1` 现在都会把输出设为中等完整性。单个文件可以这样修：
 
 ```powershell
-Unblock-File .\ZipRepairDesk.exe
+icacls .\dist\ZipRepairDesk.exe /setintegritylevel Medium
 ```
 
-从源码构建的文件，以及用 `sign.ps1` 签过名的本机文件，会自动清除这个标记。
+整个项目树都受影响时，在项目根目录执行一次：
+
+```powershell
+icacls . /setintegritylevel "(OI)(CI)M" /T /C
+```
 
 ## 从源码构建
 

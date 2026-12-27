@@ -23,16 +23,49 @@ void print(const std::wstring& text) {
 void usage() {
     print(L"用法：");
     print(L"  ZipRepairDesk-CLI.exe inspect <文件> [更多文件…]");
-    print(L"  ZipRepairDesk-CLI.exe convert [--output 目录] [--keep-tail] <文件> [更多文件…]");
+    print(L"  ZipRepairDesk-CLI.exe convert [--output 目录] [--keep-tail] [--threads N] <文件> [更多文件…]");
+    print(L"  --threads N      并行线程数 1–64（默认按中档自动分配）");
+    print(L"  --thread-mode M  低/中/高档预设：low、balanced（默认）、high，按本机逻辑处理器数分配");
 }
 
-void showProgress(void* context, uint64_t copied, uint64_t total) {
-    int* previous = static_cast<int*>(context);
-    const int percent = total ? static_cast<int>(copied * 100 / total) : 100;
-    if (percent >= *previous + 10 || percent == 100) {
-        *previous = percent;
-        print(L"进度: " + std::to_wstring(percent) + L"%");
+struct CliState {
+    CRITICAL_SECTION lock{};
+    std::vector<int> previous;
+    std::vector<std::wstring> names;
+    bool single = false;
+};
+
+void onStarted(void* context, size_t index) {
+    auto* state = static_cast<CliState*>(context);
+    EnterCriticalSection(&state->lock);
+    print(L"开始: " + state->names[index]);
+    LeaveCriticalSection(&state->lock);
+}
+
+void onProgress(void* context, size_t index, uint64_t copied, uint64_t total) {
+    auto* state = static_cast<CliState*>(context);
+    const int percent = total ? static_cast<int>((static_cast<long double>(copied) * 100.0L) /
+                                                 static_cast<long double>(total))
+                              : 100;
+    EnterCriticalSection(&state->lock);
+    int& last = state->previous[index];
+    if (percent > last && (percent >= last + 10 || percent == 100)) {
+        last = percent;
+        if (state->single) {
+            print(L"进度: " + std::to_wstring(percent) + L"%");
+        } else {
+            print(L"进度: " + state->names[index] + L" · " + std::to_wstring(percent) + L"%");
+        }
     }
+    LeaveCriticalSection(&state->lock);
+}
+
+void onFinished(void* context, size_t, const ziprepair::Result& result) {
+    auto* state = static_cast<CliState*>(context);
+    EnterCriticalSection(&state->lock);
+    print(ziprepair::statusText(result.status) + L": " + result.message);
+    if (!result.output.empty()) print(L"输出: " + result.output);
+    LeaveCriticalSection(&state->lock);
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -49,6 +82,26 @@ int wmain(int argc, wchar_t** argv) {
             options.outputDirectory = argv[++i];
         } else if (command == L"convert" && argument == L"--keep-tail") {
             options.trimTail = false;
+        } else if (command == L"convert" && argument == L"--thread-mode" && i + 1 < argc) {
+            const std::wstring value = argv[++i];
+            if (value == L"low") options.threadMode = ziprepair::Options::ThreadMode::Low;
+            else if (value == L"balanced") options.threadMode = ziprepair::Options::ThreadMode::Balanced;
+            else if (value == L"high") options.threadMode = ziprepair::Options::ThreadMode::High;
+            else {
+                print(L"线程档位必须是 low、balanced 或 high");
+                usage();
+                return 2;
+            }
+        } else if (command == L"convert" && argument == L"--threads" && i + 1 < argc) {
+            const std::wstring value = argv[++i];
+            wchar_t* end = nullptr;
+            const unsigned long parsed = wcstoul(value.c_str(), &end, 10);
+            if (!end || *end != L'\0' || value.empty() || parsed > ziprepair::kMaxThreads) {
+                print(L"线程数必须是 0–64 的整数");
+                usage();
+                return 2;
+            }
+            options.threads = static_cast<unsigned>(parsed);
         } else {
             paths.push_back(argument);
         }
@@ -58,8 +111,8 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     int failures = 0;
-    for (const auto& path : paths) {
-        if (command == L"inspect") {
+    if (command == L"inspect") {
+        for (const auto& path : paths) {
             const ziprepair::Layout layout = ziprepair::inspect(path);
             if (!layout.error.empty()) {
                 print(L"失败: " + layout.error);
@@ -84,15 +137,26 @@ int wmain(int argc, wchar_t** argv) {
             print(L"ZIP64: " + std::wstring(layout.zip64 ? L"是" : L"否"));
             print(L"尾部: " + std::to_wstring(layout.trailingBytes()));
             for (const auto& entry : layout.entries) print(L"条目: " + entry.name);
-        } else {
-            print(L"开始: " + path);
-            int previous = -1;
-            const ziprepair::Result result = ziprepair::convert(
-                path, options, &previous, &showProgress, nullptr);
-            print(ziprepair::statusText(result.status) + L": " + result.message);
-            if (!result.output.empty()) print(L"输出: " + result.output);
+        }
+    } else {
+        CliState state;
+        state.names = paths;
+        state.previous.assign(paths.size(), -1);
+        state.single = paths.size() == 1;
+        InitializeCriticalSection(&state.lock);
+        ziprepair::BatchCallbacks callbacks;
+        callbacks.context = &state;
+        callbacks.started = &onStarted;
+        callbacks.progress = &onProgress;
+        callbacks.finished = &onFinished;
+        const std::vector<ziprepair::Result> results =
+            ziprepair::convertBatch(paths, options, callbacks);
+        DeleteCriticalSection(&state.lock);
+        for (const auto& result : results) {
             if (result.status == ziprepair::Status::Failure ||
-                result.status == ziprepair::Status::Cancelled) ++failures;
+                result.status == ziprepair::Status::Cancelled) {
+                ++failures;
+            }
         }
     }
     return failures ? 1 : 0;

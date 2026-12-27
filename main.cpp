@@ -8,6 +8,7 @@
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <uxtheme.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -22,9 +23,14 @@ constexpr wchar_t kAboutClass[] = L"ZipRepairDeskAbout";
 constexpr wchar_t kSettingsKey[] = L"Software\\KILL-STAR SX\\ZipRepairDesk";
 constexpr wchar_t kThemeValue[] = L"Theme";
 constexpr wchar_t kLanguageValue[] = L"Language";
+constexpr wchar_t kThreadsValue[] = L"Threads";
 constexpr wchar_t kPersonalizeKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr wchar_t kRepoUrl[] = L"https://github.com/KILLSTARSX/ZipRepairDesk";
 constexpr wchar_t kRepoDisplay[] = L"github.com/KILLSTARSX/ZipRepairDesk";
+constexpr wchar_t kReleasesPageUrl[] = L"https://github.com/KILLSTARSX/ZipRepairDesk/releases/latest";
+constexpr wchar_t kAppVersion[] = L"2.3";
+constexpr wchar_t kUserAgent[] = L"ZipRepairDesk/2.3";
+constexpr UINT WM_APP_UPDATE_CHECK = WM_APP + 3;
 
 constexpr int IDC_ADD = 1001;
 constexpr int IDC_REMOVE = 1002;
@@ -41,6 +47,9 @@ constexpr int IDC_OPEN = 1013;
 constexpr int IDC_THEME = 1014;
 constexpr int IDC_LANGUAGE = 1015;
 constexpr int IDC_ABOUT = 1016;
+constexpr int IDC_THREADS = 1017;
+constexpr int IDC_UPDATE = 1018;
+constexpr int IDC_DOWNLOAD = 1019;
 
 constexpr UINT WM_APP_UPDATE = WM_APP + 1;
 constexpr UINT WM_APP_FINISHED = WM_APP + 2;
@@ -242,11 +251,14 @@ struct FileItem {
     uint64_t fileSize = 0;
     uint64_t workBytes = 0;
     uint64_t copiedBytes = 0;
+    uint64_t lastPostMs = 0;
     UiState state = UiState::Ready;
 };
 
 class App {
 public:
+    enum class UpdateState { Idle, Checking, UpToDate, Available, Unpublished, Failed };
+
     bool create(HINSTANCE instance, int showCommand) {
         instance_ = instance;
         loadSettings();
@@ -295,6 +307,7 @@ public:
         if (!window_) return false;
         ShowWindow(window_, showCommand);
         UpdateWindow(window_);
+        CheckForUpdates(false);
         return true;
     }
 
@@ -305,6 +318,11 @@ public:
             InterlockedExchange(&cancel_, 1);
             WaitForSingleObject(worker_, INFINITE);
             CloseHandle(worker_);
+        }
+        if (updateWorker_) {
+            WaitForSingleObject(updateWorker_, INFINITE);
+            CloseHandle(updateWorker_);
+            updateWorker_ = nullptr;
         }
         if (lockInitialized_) DeleteCriticalSection(&lock_);
         if (comInitialized_) CoUninitialize();
@@ -340,6 +358,12 @@ private:
         } else {
             language_ = systemLanguageIsChinese() ? UiLanguage::Chinese : UiLanguage::English;
             storeDword(kLanguageValue, english() ? 1 : 0);
+        }
+        DWORD storedThreads = 0;
+        if (queryDword(HKEY_CURRENT_USER, kSettingsKey, kThreadsValue, storedThreads)) {
+            if (storedThreads <= 2) {
+                threadMode_ = static_cast<ziprepair::Options::ThreadMode>(storedThreads);
+            }
         }
         palette_ = light_ ? kLightPalette : kDarkPalette;
     }
@@ -514,6 +538,57 @@ private:
         return english() ? L"中文" : L"EN";
     }
 
+    const wchar_t* threadModeLabel(ziprepair::Options::ThreadMode mode) const {
+        switch (mode) {
+            case ziprepair::Options::ThreadMode::Low: return english() ? L"Low" : L"低";
+            case ziprepair::Options::ThreadMode::High: return english() ? L"High" : L"高";
+            default: return english() ? L"Balanced" : L"中";
+        }
+    }
+
+    unsigned effectiveThreads() const {
+        return ziprepair::resolveThreadCount(0, threadMode_);
+    }
+
+    std::wstring threadButtonText() const {
+        return english()
+            ? L"Threads: " + std::wstring(threadModeLabel(threadMode_)) + L" (" +
+                  std::to_wstring(effectiveThreads()) + L")"
+            : L"线程：" + std::wstring(threadModeLabel(threadMode_)) + L"（" +
+                  std::to_wstring(effectiveThreads()) + L"）";
+    }
+
+    void showThreadMenu() {
+        if (working_ || !threadsButton_) return;
+        static const ziprepair::Options::ThreadMode kModes[] = {
+            ziprepair::Options::ThreadMode::Low,
+            ziprepair::Options::ThreadMode::Balanced,
+            ziprepair::Options::ThreadMode::High,
+        };
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        for (unsigned i = 0; i < 3; ++i) {
+            const unsigned count = ziprepair::resolveThreadCount(0, kModes[i]);
+            std::wstring label = std::wstring(threadModeLabel(kModes[i])) +
+                (english() ? L" (" + std::to_wstring(count) + L" threads)"
+                           : L"（" + std::to_wstring(count) + L" 线程）");
+            const UINT flags = MF_STRING | (threadMode_ == kModes[i] ? MF_CHECKED : MF_UNCHECKED);
+            AppendMenuW(menu, flags, i + 1, label.c_str());
+        }
+        RECT rect{};
+        GetWindowRect(threadsButton_, &rect);
+        SetForegroundWindow(window_);
+        const int command = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_TOPALIGN,
+                                           rect.left, rect.bottom + scale(2), 0, window_, nullptr);
+        DestroyMenu(menu);
+        if (command >= 1 && command <= 3) {
+            threadMode_ = kModes[command - 1];
+            storeDword(kThreadsValue, static_cast<DWORD>(threadMode_));
+            SetWindowTextW(threadsButton_, threadButtonText().c_str());
+            InvalidateRect(threadsButton_, nullptr, FALSE);
+        }
+    }
+
     void createControls() {
         dpi_ = static_cast<int>(GetDpiForWindow(window_));
         recreateFonts();
@@ -543,6 +618,8 @@ private:
                                     BS_OWNERDRAW | WS_TABSTOP, 828, 156, 88, 32, IDC_BROWSE);
         trimCheck_ = makeControl(WC_BUTTONW, tr(L"同时清理末尾的多余数据", L"Trim trailing data"),
                                  BS_OWNERDRAW | WS_TABSTOP, 42, 200, 340, 24, IDC_TRIM);
+        threadsButton_ = makeControl(WC_BUTTONW, threadButtonText().c_str(),
+                                     BS_OWNERDRAW | WS_TABSTOP, 0, 194, 190, 30, IDC_THREADS);
 
         list_ = makeControl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP,
                             24, 282, 912, 290, IDC_LIST);
@@ -588,10 +665,12 @@ private:
                                     0, 28, 60, 34, IDC_LANGUAGE);
         aboutButton_ = makeControl(WC_BUTTONW, tr(L"关于", L"About"), BS_OWNERDRAW | WS_TABSTOP,
                                    0, 28, 72, 34, IDC_ABOUT);
+        updateButton_ = makeControl(WC_BUTTONW, tr(L"检查更新", L"Check updates"),
+                                    BS_OWNERDRAW | WS_TABSTOP, 0, 28, 104, 34, IDC_UPDATE);
 
         for (HWND control : {addButton_, removeButton_, clearButton_, browseButton_, trimCheck_,
-                             openButton_, cancelButton_, startButton_, themeChip_, languageChip_,
-                             aboutButton_}) {
+                             threadsButton_, openButton_, cancelButton_, startButton_, themeChip_,
+                             languageChip_, aboutButton_, updateButton_}) {
             SetWindowSubclass(control, &App::hoverProc, 1, reinterpret_cast<DWORD_PTR>(this));
         }
 
@@ -647,6 +726,9 @@ private:
         MoveWindow(languageChip_, chipX, chipsY, languageWidth, scale(34), TRUE);
         chipX -= themeWidth + chipGap;
         MoveWindow(themeChip_, chipX, chipsY, themeWidth, scale(34), TRUE);
+        const int updateWidth = scale(104);
+        chipX -= updateWidth + chipGap;
+        MoveWindow(updateButton_, chipX, chipsY, updateWidth, scale(34), TRUE);
 
         const int browseWidth = scale(88);
         const int browseX = width - margin - scale(18) - browseWidth;
@@ -656,6 +738,9 @@ private:
         MoveWindow(outputEdit_, outputX, scale(158),
                    std::max(scale(100), browseX - outputX - scale(12)), scale(30), TRUE);
         MoveWindow(trimCheck_, margin + scale(18), scale(200), scale(340), scale(24), TRUE);
+        const int threadsWidth = scale(196);
+        MoveWindow(threadsButton_, width - margin - scale(18) - threadsWidth, scale(194),
+                   threadsWidth, scale(30), TRUE);
 
         const int listY = scale(282);
         const int listHeight = std::max(scale(100), height - listY - scale(142));
@@ -690,6 +775,8 @@ private:
         EnableWindow(outputEdit_, !working_);
         EnableWindow(browseButton_, !working_);
         EnableWindow(trimCheck_, !working_);
+        EnableWindow(threadsButton_, !working_);
+        EnableWindow(updateButton_, true);
         EnableWindow(startButton_, !working_ && hasReadyItems());
         EnableWindow(cancelButton_, working_ && !InterlockedCompareExchange(&cancel_, 0, 0));
         EnableWindow(openButton_, !working_ && selectedOutputAvailable());
@@ -776,7 +863,7 @@ private:
             FileItem item;
             item.path = path;
             item.fileSize = fileSize(path);
-            item.layout = ziprepair::inspect(path, coreLanguage());
+            item.layout = ziprepair::inspect(path, coreLanguage(), false);
             classify(item);
             items_.push_back(std::move(item));
             ++added;
@@ -808,37 +895,52 @@ private:
     void refreshItem(size_t index) {
         if (index >= items_.size()) return;
         std::wstring detail;
-        std::wstring runningStatus;
+        UiState state = UiState::Ready;
+        size_t runningCount = 0;
+        uint64_t copiedTotal = 0;
+        uint64_t workTotal = 0;
+        std::wstring runningName;
+        uint64_t runningCopied = 0;
+        uint64_t runningWork = 0;
         {
             EnterCriticalSection(&lock_);
             const FileItem& item = items_[index];
             detail = item.detail;
-            uint64_t total = 0;
-            uint64_t copied = 0;
-            size_t runningIndex = items_.size();
-            for (size_t i = 0; i < items_.size(); ++i) {
-                total += items_[i].workBytes;
-                copied += items_[i].copiedBytes;
-                if (items_[i].state == UiState::Running) runningIndex = i;
+            state = item.state;
+            runningCount = runningCount_;
+            copiedTotal = copiedTotal_ > 0 ? static_cast<uint64_t>(copiedTotal_) : 0;
+            workTotal = totalWork_ > 0 ? static_cast<uint64_t>(totalWork_) : 0;
+            if (runningCount == 1) {
+                for (size_t i = 0; i < items_.size(); ++i) {
+                    if (items_[i].state == UiState::Running) {
+                        runningName = fileName(items_[i].path);
+                        runningCopied = items_[i].copiedBytes;
+                        runningWork = items_[i].workBytes;
+                        break;
+                    }
+                }
             }
-            if (runningIndex < items_.size()) {
-                const FileItem& current = items_[runningIndex];
-                runningStatus = tr(L"正在处理 ", L"Processing ") + fileName(current.path) + L" · " +
-                                ziprepair::formatSize(current.copiedBytes) + L" / " +
-                                ziprepair::formatSize(current.workBytes);
-            }
-            const int position = total
-                ? static_cast<int>((static_cast<long double>(copied) * 1000.0L) /
-                                   static_cast<long double>(total))
-                : 0;
-            SendMessageW(progress_, PBM_SETPOS, std::clamp(position, 0, 1000), 0);
             LeaveCriticalSection(&lock_);
         }
+        const int position = workTotal
+            ? static_cast<int>((static_cast<long double>(copiedTotal) * 1000.0L) /
+                               static_cast<long double>(workTotal))
+            : 0;
+        SendMessageW(progress_, PBM_SETPOS, std::clamp(position, 0, 1000), 0);
         ListView_SetItemText(list_, static_cast<int>(index), 2,
-                             const_cast<LPWSTR>(stateText(items_[index].state, language_)));
+                             const_cast<LPWSTR>(stateText(state, language_)));
         ListView_SetItemText(list_, static_cast<int>(index), 3,
                              const_cast<LPWSTR>(detail.c_str()));
-        if (!runningStatus.empty()) setStatus(runningStatus);
+        if (runningCount > 1) {
+            setStatus(tr(L"正在并行处理 ", L"Processing ") + std::to_wstring(runningCount) +
+                      tr(L" 个文件 · 已复制 ", L" files · copied ") +
+                      ziprepair::formatSize(copiedTotal) + L" / " +
+                      ziprepair::formatSize(workTotal));
+        } else if (runningCount == 1 && !runningName.empty()) {
+            setStatus(tr(L"正在处理 ", L"Processing ") + runningName + L" · " +
+                      ziprepair::formatSize(runningCopied) + L" / " +
+                      ziprepair::formatSize(runningWork));
+        }
         updateButtons();
     }
 
@@ -926,14 +1028,19 @@ private:
         options.outputDirectory = output.data();
         options.trimTail = trimEnabled_;
         options.language = coreLanguage();
+        options.threads = 0;
+        options.threadMode = threadMode_;
         queue_.clear();
         EnterCriticalSection(&lock_);
+        int64_t totalWork = 0;
+        int64_t copiedTotal = 0;
         for (size_t i = 0; i < items_.size(); ++i) {
             FileItem& item = items_[i];
             if (item.state == UiState::Ready || item.state == UiState::Failure ||
                 item.state == UiState::Cancelled) {
                 item.state = UiState::Ready;
                 item.copiedBytes = 0;
+                item.lastPostMs = 0;
                 item.detail = tr(L"等待处理", L"Queued");
                 item.output.clear();
                 if (item.workBytes == 0) item.workBytes = item.fileSize;
@@ -941,22 +1048,29 @@ private:
             } else if (item.state == UiState::NoConversion) {
                 item.copiedBytes = item.workBytes;
             }
+            totalWork += static_cast<int64_t>(item.workBytes);
+            copiedTotal += static_cast<int64_t>(item.copiedBytes);
         }
+        totalWork_ = totalWork;
+        copiedTotal_ = copiedTotal;
+        runningCount_ = 0;
         LeaveCriticalSection(&lock_);
         if (queue_.empty()) return;
 
         working_ = true;
+        batchStartTick_ = GetTickCount64();
         SendMessageW(progress_, PBM_SETPOS, 0, 0);
         ShowWindow(progress_, SW_SHOW);
         closeWhenDone_ = false;
         InterlockedExchange(&cancel_, 0);
-        completed_ = succeeded_ = failed_ = 0;
+        completed_ = succeeded_ = failed_ = cancelled_ = 0;
         setStatus(tr(L"正在准备转换…", L"Preparing…"));
         rebuildList();
         worker_ = CreateThread(nullptr, 0, &App::workerEntry,
                                new WorkerArguments{this, options}, 0, nullptr);
         if (!worker_) {
             working_ = false;
+            ShowWindow(progress_, SW_HIDE);
             setStatus(tr(L"无法启动批量任务", L"Unable to start the batch"));
         }
         updateButtons();
@@ -967,12 +1081,6 @@ private:
         ziprepair::Options options;
     };
 
-    struct CallbackContext {
-        App* app;
-        size_t index;
-        uint64_t lastPost = 0;
-    };
-
     static DWORD WINAPI workerEntry(LPVOID parameter) {
         WorkerArguments* arguments = static_cast<WorkerArguments*>(parameter);
         arguments->app->worker(arguments->options);
@@ -980,73 +1088,92 @@ private:
         return 0;
     }
 
-    static void progressCallback(void* context, uint64_t copied, uint64_t total) {
-        auto* callback = static_cast<CallbackContext*>(context);
-        App* app = callback->app;
+    static void batchStarted(void* context, size_t index) {
+        auto* app = static_cast<App*>(context);
         EnterCriticalSection(&app->lock_);
-        callback->app->items_[callback->index].copiedBytes = copied;
-        callback->app->items_[callback->index].workBytes = total;
-        LeaveCriticalSection(&app->lock_);
-        const uint64_t now = GetTickCount64();
-        if (copied == total || now - callback->lastPost >= 100) {
-            callback->lastPost = now;
-            PostMessageW(app->window_, WM_APP_UPDATE, callback->index, 0);
+        if (index < app->items_.size()) {
+            FileItem& item = app->items_[index];
+            item.state = UiState::Running;
+            item.detail = app->tr(L"正在读取并写入新文件…", L"Reading and writing the new file…");
+            item.lastPostMs = 0;
+            ++app->runningCount_;
         }
+        LeaveCriticalSection(&app->lock_);
+        PostMessageW(app->window_, WM_APP_UPDATE, static_cast<WPARAM>(index), 0);
     }
 
-    static bool cancelCallback(void* context) {
-        auto* callback = static_cast<CallbackContext*>(context);
-        return InterlockedCompareExchange(&callback->app->cancel_, 0, 0) != 0;
+    static void batchProgress(void* context, size_t index, uint64_t copied, uint64_t total) {
+        auto* app = static_cast<App*>(context);
+        bool post = false;
+        EnterCriticalSection(&app->lock_);
+        if (index < app->items_.size()) {
+            FileItem& item = app->items_[index];
+            const int64_t oldWork = static_cast<int64_t>(item.workBytes);
+            const int64_t oldCopied = static_cast<int64_t>(item.copiedBytes);
+            const uint64_t bounded = std::min(copied, total);
+            item.workBytes = total;
+            item.copiedBytes = bounded;
+            app->totalWork_ += static_cast<int64_t>(total) - oldWork;
+            app->copiedTotal_ += static_cast<int64_t>(bounded) - oldCopied;
+            const uint64_t now = GetTickCount64();
+            if (bounded == total || now - item.lastPostMs >= 100) {
+                item.lastPostMs = now;
+                post = true;
+            }
+        }
+        LeaveCriticalSection(&app->lock_);
+        if (post) PostMessageW(app->window_, WM_APP_UPDATE, static_cast<WPARAM>(index), 0);
     }
 
-    void worker(const ziprepair::Options& options) {
-        for (const size_t index : queue_) {
-            if (InterlockedCompareExchange(&cancel_, 0, 0)) break;
-            std::wstring path;
-            EnterCriticalSection(&lock_);
-            items_[index].state = UiState::Running;
-            items_[index].detail = tr(L"正在读取并写入新文件…", L"Reading and writing the new file…");
-            path = items_[index].path;
-            LeaveCriticalSection(&lock_);
-            PostMessageW(window_, WM_APP_UPDATE, index, 0);
-
-            CallbackContext callback{this, index, 0};
-            const ziprepair::Result result = ziprepair::convert(
-                path, options, &callback, &App::progressCallback, &App::cancelCallback);
-
-            EnterCriticalSection(&lock_);
-            FileItem& item = items_[index];
+    static void batchFinished(void* context, size_t index, const ziprepair::Result& result) {
+        auto* app = static_cast<App*>(context);
+        EnterCriticalSection(&app->lock_);
+        if (index < app->items_.size()) {
+            FileItem& item = app->items_[index];
+            if (item.state == UiState::Running && app->runningCount_ > 0) --app->runningCount_;
+            const int64_t oldCopied = static_cast<int64_t>(item.copiedBytes);
             item.output = result.output;
             item.detail = result.message;
             item.layout = result.layout;
+            item.layout.entries.clear();
+            item.layout.entries.shrink_to_fit();
             if (result.status == ziprepair::Status::Success) {
                 item.state = UiState::Success;
                 item.copiedBytes = item.workBytes;
-                ++succeeded_;
+                ++app->succeeded_;
             } else if (result.status == ziprepair::Status::NoConversion) {
                 item.state = UiState::NoConversion;
+                item.copiedBytes = item.workBytes;
             } else if (result.status == ziprepair::Status::Cancelled) {
                 item.state = UiState::Cancelled;
+                ++app->cancelled_;
             } else {
                 item.state = UiState::Failure;
-                ++failed_;
+                ++app->failed_;
             }
-            LeaveCriticalSection(&lock_);
-            ++completed_;
-            PostMessageW(window_, WM_APP_UPDATE, index, 0);
+            app->copiedTotal_ += static_cast<int64_t>(item.copiedBytes) - oldCopied;
+            ++app->completed_;
         }
+        LeaveCriticalSection(&app->lock_);
+        PostMessageW(app->window_, WM_APP_UPDATE, static_cast<WPARAM>(index), 0);
+    }
 
-        if (InterlockedCompareExchange(&cancel_, 0, 0)) {
-            EnterCriticalSection(&lock_);
-            for (const size_t index : queue_) {
-                FileItem& item = items_[index];
-                if (item.state == UiState::Ready || item.state == UiState::Running) {
-                    item.state = UiState::Cancelled;
-                    item.detail = tr(L"未处理", L"Not processed");
-                }
-            }
-            LeaveCriticalSection(&lock_);
-        }
+    static bool batchCancelled(void* context) {
+        auto* app = static_cast<App*>(context);
+        return InterlockedCompareExchange(&app->cancel_, 0, 0) != 0;
+    }
+
+    void worker(const ziprepair::Options& options) {
+        std::vector<std::wstring> paths;
+        paths.reserve(queue_.size());
+        for (const size_t index : queue_) paths.push_back(items_[index].path);
+        ziprepair::BatchCallbacks callbacks;
+        callbacks.context = this;
+        callbacks.started = &App::batchStarted;
+        callbacks.progress = &App::batchProgress;
+        callbacks.finished = &App::batchFinished;
+        callbacks.cancelled = &App::batchCancelled;
+        ziprepair::convertBatch(paths, options, callbacks);
         PostMessageW(window_, WM_APP_FINISHED, 0, 0);
     }
 
@@ -1057,13 +1184,23 @@ private:
             worker_ = nullptr;
         }
         working_ = false;
+        const uint64_t elapsedMs = GetTickCount64() - batchStartTick_;
+        const uint64_t tenths = (elapsedMs + 50) / 100;
+        const std::wstring elapsed = std::to_wstring(tenths / 10) + L"." +
+                                     std::to_wstring(tenths % 10);
+        std::wstring summary;
         if (english()) {
-            setStatus(L"Finished · succeeded " + std::to_wstring(succeeded_) + L" · failed " +
-                      std::to_wstring(failed_) + L" · total " + std::to_wstring(completed_));
+            summary = L"Finished · succeeded " + std::to_wstring(succeeded_) + L" · failed " +
+                      std::to_wstring(failed_);
+            if (cancelled_) summary += L" · cancelled " + std::to_wstring(cancelled_);
+            summary += L" · " + std::to_wstring(completed_) + L" total · " + elapsed + L" s";
         } else {
-            setStatus(L"处理结束 · 成功 " + std::to_wstring(succeeded_) + L" · 失败 " +
-                      std::to_wstring(failed_) + L" · 共 " + std::to_wstring(completed_) + L" 个");
+            summary = L"处理结束 · 成功 " + std::to_wstring(succeeded_) + L" · 失败 " +
+                      std::to_wstring(failed_);
+            if (cancelled_) summary += L" · 取消 " + std::to_wstring(cancelled_);
+            summary += L" · 共 " + std::to_wstring(completed_) + L" 个 · 用时 " + elapsed + L" 秒";
         }
+        setStatus(summary);
         updateButtons();
         ShowWindow(progress_, SW_HIDE);
         if (closeWhenDone_) DestroyWindow(window_);
@@ -1234,6 +1371,363 @@ private:
         CloseClipboard();
     }
 
+    // ---------- 检查更新 ----------
+    static std::wstring trimWide(std::wstring text) {
+        const wchar_t* space = L" \t\r\n";
+        const size_t first = text.find_first_not_of(space);
+        if (first == std::wstring::npos) return L"";
+        const size_t last = text.find_last_not_of(space);
+        return text.substr(first, last - first + 1);
+    }
+
+    // Extracts the "tag_name" string value from the first GitHub release JSON object.
+    static bool parseTagName(const std::string& json, std::wstring& tag) {
+        const size_t key = json.find("\"tag_name\"");
+        if (key == std::string::npos) return false;
+        size_t pos = json.find(':', key + 10);
+        if (pos == std::string::npos) return false;
+        ++pos;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) ++pos;
+        if (pos >= json.size() || json[pos] != '"') return false;
+        ++pos;
+        std::string value;
+        while (pos < json.size() && json[pos] != '"') {
+            if (json[pos] == '\\' && pos + 1 < json.size()) {
+                ++pos;
+                if (json[pos] == 'u' && pos + 4 < json.size()) {
+                    unsigned code = 0;
+                    for (int i = 1; i <= 4; ++i) {
+                        const char c = json[pos + i];
+                        code <<= 4;
+                        if (c >= '0' && c <= '9') code |= static_cast<unsigned>(c - '0');
+                        else if (c >= 'a' && c <= 'f') code |= static_cast<unsigned>(c - 'a' + 10);
+                        else if (c >= 'A' && c <= 'F') code |= static_cast<unsigned>(c - 'A' + 10);
+                        else return false;
+                    }
+                    value += static_cast<char>(code & 0xFF);
+                    pos += 4;
+                } else {
+                    value += json[pos];
+                }
+            } else {
+                value += json[pos];
+            }
+            ++pos;
+        }
+        if (pos >= json.size()) return false;
+        const int length = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+        if (length <= 0) return false;
+        tag.assign(static_cast<size_t>(length), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), tag.data(), length);
+        tag = trimWide(tag);
+        return !tag.empty();
+    }
+
+    // Parses "v2.3.1", "2.4" or "2.3.0-beta" into numeric components; trailing text is ignored.
+    static bool parseVersion(const std::wstring& text, std::vector<unsigned>& parts) {
+        parts.clear();
+        std::wstring value = trimWide(text);
+        if (!value.empty() && (value[0] == L'v' || value[0] == L'V')) value.erase(0, 1);
+        size_t pos = 0;
+        while (pos < value.size()) {
+            if (value[pos] < L'0' || value[pos] > L'9') break;
+            unsigned number = 0;
+            while (pos < value.size() && value[pos] >= L'0' && value[pos] <= L'9') {
+                number = number * 10 + static_cast<unsigned>(value[pos] - L'0');
+                ++pos;
+            }
+            parts.push_back(number);
+            if (pos < value.size() && value[pos] == L'.') {
+                ++pos;
+            } else {
+                break;
+            }
+        }
+        while (!parts.empty() && parts.back() == 0) parts.pop_back();
+        return !parts.empty();
+    }
+
+    static int compareVersions(const std::wstring& left, const std::wstring& right) {
+        std::vector<unsigned> a, b;
+        if (!parseVersion(left, a) || !parseVersion(right, b)) return 0;
+        const size_t count = std::max(a.size(), b.size());
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned x = i < a.size() ? a[i] : 0;
+            const unsigned y = i < b.size() ? b[i] : 0;
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return 0;
+    }
+
+    static std::wstring compactVersion(const std::wstring& tag) {
+        std::wstring value = tag;
+        if (!value.empty() && (value[0] == L'v' || value[0] == L'V')) value.erase(0, 1);
+        return value;
+    }
+
+    void setUpdateStatus(UpdateState state, const std::wstring& text) {
+        updateState_ = state;
+        updateStatusText_ = text;
+        if (about_ && aboutStatus_) {
+            SetWindowTextW(aboutStatus_, updateStatusText_.c_str());
+            InvalidateRect(aboutStatus_, nullptr, TRUE);
+        }
+        if (about_) updateAboutStatus();
+        if (window_) {
+            SetWindowTextW(updateButton_, updateState_ == UpdateState::Available
+                ? tr(L"有新版本", L"Update available") : tr(L"检查更新", L"Check updates"));
+            InvalidateRect(updateButton_, nullptr, FALSE);
+        }
+    }
+
+    void updateAboutStatus() {
+        if (!about_ || !aboutStatus_) return;
+        SetWindowTextW(aboutStatus_, updateStatusText_.c_str());
+        if (aboutUpdateButton_) {
+            SetWindowTextW(aboutUpdateButton_,
+                           updateState_ == UpdateState::Available ? tr(L"打开下载页", L"Open download page")
+                                                                  : tr(L"检查更新", L"Check for updates"));
+            InvalidateRect(aboutUpdateButton_, nullptr, FALSE);
+        }
+    }
+
+    struct UpdateRequest {
+        App* app = nullptr;
+        bool manual = false;
+    };
+
+    static DWORD WINAPI updateThreadEntry(LPVOID parameter) {
+        UpdateRequest* request = static_cast<UpdateRequest*>(parameter);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        request->app->checkUpdatesOnWorker(request->manual);
+        delete request;
+        return 0;
+    }
+
+    void startUpdateCheck(bool manual) {
+        if (updateChecking_) {
+            if (manual) {
+                setUpdateStatus(UpdateState::Checking,
+                                tr(L"正在检查更新…", L"Checking for updates…"));
+            }
+            return;
+        }
+        updateChecking_ = true;
+        setUpdateStatus(UpdateState::Checking,
+                        tr(L"正在检查更新…", L"Checking for updates…"));
+        updateWorker_ = CreateThread(nullptr, 0, &updateThreadEntry,
+                                     new UpdateRequest{this, manual}, 0, nullptr);
+        if (!updateWorker_) {
+            updateChecking_ = false;
+            setUpdateStatus(UpdateState::Failed,
+                            tr(L"无法启动更新检查", L"Unable to start the update check"));
+        }
+    }
+
+    void CheckForUpdates(bool manual) { startUpdateCheck(manual); }
+
+    void checkUpdatesOnWorker(bool manual) {
+        std::string body;
+        std::wstring tag;
+        UpdateState state = UpdateState::Failed;
+        std::wstring message;
+        bool published = false;
+        bool ok = fetchLatestRelease(body);
+        if (ok && parseTagName(body, tag) && !tag.empty()) {
+            published = true;
+        } else {
+            tag.clear();
+            ok = fetchReleaseAtom(tag, published);
+        }
+        if (ok && published && !tag.empty()) {
+            latestVersion_ = compactVersion(tag);
+            const int order = compareVersions(latestVersion_, kAppVersion);
+            if (order > 0) {
+                state = UpdateState::Available;
+                latestReleaseUrl_ = kReleasesPageUrl;
+                message = english()
+                    ? L"New version " + latestVersion_ + L" is available (you have " + std::wstring(kAppVersion) + L")"
+                    : L"发现新版本 " + latestVersion_ + L"（当前 " + std::wstring(kAppVersion) + L"）";
+            } else {
+                state = UpdateState::UpToDate;
+                message = english()
+                    ? L"You are up to date (" + std::wstring(kAppVersion) + L")"
+                    : L"已是最新版本（" + std::wstring(kAppVersion) + L"）";
+            }
+        } else if (ok) {
+            // The repository has no published release or tag yet. Report that honestly
+            // instead of claiming the running build is the latest.
+            state = UpdateState::Unpublished;
+            message = english()
+                ? L"GitHub has no published release yet"
+                : L"GitHub 上还没有已发布的版本";
+        } else {
+            state = UpdateState::Failed;
+            message = english()
+                ? L"Could not check for updates. Check your network connection."
+                : L"检查更新失败，请检查网络连接后重试";
+        }
+        updateResultMessage_ = message;
+        updateChecking_ = false;
+        PostMessageW(window_, WM_APP_UPDATE_CHECK, static_cast<WPARAM>(state), 0);
+        (void)manual;
+    }
+
+    // Fallback when the unauthenticated GitHub API is rate-limited: the public Atom
+    // feed is not subject to API quotas. Returns the newest tag, or an empty string.
+    bool fetchReleaseAtom(std::wstring& tag, bool& published) {
+        tag.clear();
+        published = false;
+        HINTERNET session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!session) {
+            session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        }
+        if (!session) return false;
+        WinHttpSetTimeouts(session, 5000, 5000, 8000, 8000);
+        HINTERNET connect = WinHttpConnect(session, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!connect) {
+            WinHttpCloseHandle(session);
+            return false;
+        }
+        bool ok = false;
+        for (const wchar_t* path : {L"/KILLSTARSX/ZipRepairDesk/releases.atom",
+                                    L"/KILLSTARSX/ZipRepairDesk/tags.atom"}) {
+            HINTERNET request = WinHttpOpenRequest(connect, L"GET", path, nullptr,
+                                                   WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                   WINHTTP_FLAG_SECURE);
+            if (!request) continue;
+            WinHttpAddRequestHeaders(request, L"Accept: application/atom+xml\r\n", static_cast<DWORD>(-1),
+                                     WINHTTP_ADDREQ_FLAG_ADD);
+            WinHttpAddRequestHeaders(request, L"User-Agent: ZipRepairDesk\r\n", static_cast<DWORD>(-1),
+                                     WINHTTP_ADDREQ_FLAG_ADD);
+            if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(request, nullptr)) {
+                DWORD status = 0;
+                DWORD statusSize = sizeof(status);
+                WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+                if (status == 200) {
+                    std::string xml;
+                    DWORD available = 0;
+                    bool complete = true;
+                    while (WinHttpQueryDataAvailable(request, &available) && available > 0) {
+                        if (xml.size() + available > 512 * 1024) { complete = false; break; }
+                        std::string chunk(available, '\0');
+                        DWORD got = 0;
+                        if (!WinHttpReadData(request, chunk.data(), available, &got) || got == 0) {
+                            complete = false;
+                            break;
+                        }
+                        xml.append(chunk.data(), got);
+                    }
+                    if (complete) {
+                        if (extractFirstEntryId(xml, tag)) {
+                            published = true;
+                            ok = true;
+                            WinHttpCloseHandle(request);
+                            break;
+                        }
+                        // A feed with no <entry> means the repository has no releases
+                        // or tags yet; the check succeeds but reports "unpublished".
+                        if (xml.find("<entry") == std::string::npos) {
+                            ok = true;
+                            WinHttpCloseHandle(request);
+                            break;
+                        }
+                    }
+                }
+            }
+            WinHttpCloseHandle(request);
+        }
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        return ok;
+    }
+
+    // Atom entries look like <entry><id>tag:github.com,2008:Repository/123/v2.3.0</id>...
+    // The first entry is the newest release/tag. A feed without entries is valid and
+    // simply means nothing has been published; fetchReleaseAtom treats that as up to date.
+    static bool extractFirstEntryId(const std::string& xml, std::wstring& tag) {
+        tag.clear();
+        const size_t entry = xml.find("<entry");
+        if (entry == std::string::npos) return false;
+        const size_t idStart = xml.find("<id>", entry);
+        if (idStart == std::string::npos) return false;
+        const size_t idEnd = xml.find("</id>", idStart);
+        if (idEnd == std::string::npos) return false;
+        std::string id = xml.substr(idStart + 4, idEnd - idStart - 4);
+        // The tag is the last path component of the entry id.
+        const size_t slash = id.find_last_of('/');
+        std::string name = slash == std::string::npos ? id : id.substr(slash + 1);
+        // Strip URL-encoded characters such as %2F if any; tags here are plain.
+        while (!name.empty() && (name.back() == '\r' || name.back() == '\n' || name.back() == ' ')) name.pop_back();
+        if (name.empty()) return false;
+        const int length = MultiByteToWideChar(CP_UTF8, 0, name.data(), static_cast<int>(name.size()), nullptr, 0);
+        if (length <= 0) return false;
+        tag.assign(static_cast<size_t>(length), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, name.data(), static_cast<int>(name.size()), tag.data(), length);
+        tag = trimWide(tag);
+        return !tag.empty();
+    }
+
+    // Minimal HTTPS GET using WinHTTP; follows redirects, requires HTTP 200, caps the body.
+    bool fetchLatestRelease(std::string& body) {
+        const wchar_t* agent = kUserAgent;
+        HINTERNET session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!session) {
+            session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        }
+        if (!session) return false;
+        WinHttpSetTimeouts(session, 5000, 5000, 8000, 8000);
+        HINTERNET connect = WinHttpConnect(session, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!connect) {
+            WinHttpCloseHandle(session);
+            return false;
+        }
+        HINTERNET request = WinHttpOpenRequest(connect, L"GET",
+                                               L"/repos/KILLSTARSX/ZipRepairDesk/releases/latest",
+                                               nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                               WINHTTP_FLAG_SECURE);
+        bool ok = false;
+        if (request) {
+            WinHttpAddRequestHeaders(request, L"Accept: application/vnd.github+json\r\n", static_cast<DWORD>(-1),
+                                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+            WinHttpAddRequestHeaders(request, L"User-Agent: ZipRepairDesk\r\n", static_cast<DWORD>(-1),
+                                     WINHTTP_ADDREQ_FLAG_ADD);
+            if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(request, nullptr)) {
+                DWORD status = 0;
+                DWORD statusSize = sizeof(status);
+                WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+                if (status == 200) {
+                    DWORD available = 0;
+                    body.clear();
+                    bool complete = true;
+                    while (WinHttpQueryDataAvailable(request, &available) && available > 0) {
+                        if (body.size() + available > 256 * 1024) { complete = false; break; }
+                        std::string chunk(available, '\0');
+                        DWORD got = 0;
+                        if (!WinHttpReadData(request, chunk.data(), available, &got) || got == 0) {
+                            complete = false;
+                            break;
+                        }
+                        body.append(chunk.data(), got);
+                    }
+                    ok = complete && !body.empty();
+                }
+            }
+            WinHttpCloseHandle(request);
+        }
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        return ok;
+    }
+
     void openExternalUrl(const wchar_t* url) {
         if (edgeRunsElevated()) {
             std::wstring message =
@@ -1346,7 +1840,8 @@ private:
     }
 
     void drawChip(const DRAWITEMSTRUCT& draw) {
-        FillRect(draw.hDC, const_cast<LPRECT>(&draw.rcItem), windowBrush_);
+        FillRect(draw.hDC, const_cast<LPRECT>(&draw.rcItem),
+                 draw.CtlID == IDC_THREADS ? cardBrush_ : windowBrush_);
         wchar_t text[64]{};
         GetWindowTextW(draw.hwndItem, text, 64);
         const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
@@ -1552,7 +2047,7 @@ private:
             item.detail = tr(L"未处理", L"Not processed");
             return;
         }
-        item.layout = ziprepair::inspect(item.path, coreLanguage());
+        item.layout = ziprepair::inspect(item.path, coreLanguage(), false);
         classify(item);
     }
 
@@ -1571,6 +2066,9 @@ private:
         InvalidateRect(outputEdit_, nullptr, TRUE);
         SetWindowTextW(browseButton_, tr(L"浏览…", L"Browse…"));
         SetWindowTextW(trimCheck_, tr(L"同时清理末尾的多余数据", L"Trim trailing data"));
+        SetWindowTextW(threadsButton_, threadButtonText().c_str());
+        SetWindowTextW(updateButton_, updateState_ == UpdateState::Available
+            ? tr(L"有新版本", L"Update available") : tr(L"检查更新", L"Check updates"));
         SetWindowTextW(status_, tr(L"准备就绪 · 源文件始终保持不变",
                                   L"Ready · source files are never modified"));
         SetWindowTextW(openButton_, tr(L"打开输出位置", L"Open output"));
@@ -1605,45 +2103,74 @@ private:
         applyLanguage();
     }
 
+    std::wstring aboutLogText() const {
+        if (english()) {
+            return L"2.3  Multi-threaded batch processing (up to 64 threads) and chunked large-file copy\n"
+                   L"      Buffered metadata parsing, faster CRC-32, preallocated output, memory trimming\n"
+                   L"      Check for updates from the main window and the About dialog\n"
+                   L"2.2  Hover and toggle animations · link hover style\n"
+                   L"      Released under the Apache License 2.0\n"
+                   L"2.1  Dark / light theme · Chinese / English UI\n"
+                   L"      First run follows system language and theme\n"
+                   L"      About window with a direct GitHub link\n"
+                   L"2.0  RAR / 7Z repair · video detection · redesigned UI\n"
+                   L"1.0  First release: repair MP4-prefixed ZIP";
+        }
+        return L"2.3  多线程批量处理（最高 64 线程）· 大文件分块并行复制\n"
+               L"      元数据缓冲读取 · 更快的 CRC-32 · 预分配输出 · 内存回收\n"
+               L"      主窗口与关于窗口新增检查更新\n"
+               L"2.2  悬停与开关动画 · 链接悬停样式\n"
+               L"      以 Apache 2.0 许可开源发布\n"
+               L"2.1  深色 / 浅色主题 · 中文 / 英文界面\n"
+               L"      首次启动按系统语言与系统主题自动选择\n"
+               L"      新增关于窗口，可直接打开 GitHub\n"
+               L"2.0  RAR / 7Z 修复 · 视频文件识别 · 界面重做\n"
+               L"1.0  首个版本：修复 MP4 前缀 ZIP";
+    }
+
     void createAboutControls() {
         SetWindowTextW(about_, tr(L"关于 · 伪装压缩包修复器", L"About · Disguised Archive Repairer"));
         aboutTitle_ = makeAboutControl(WC_STATICW, windowTitle(), SS_LEFT,
                                        32, 22, 544, 34);
         SendMessageW(aboutTitle_, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont_), TRUE);
-        aboutVersion_ = makeAboutControl(WC_STATICW, tr(L"版本 2.2 · Apache 2.0 许可",
-                                                        L"Version 2.2 · Apache License 2.0"),
+        aboutVersion_ = makeAboutControl(WC_STATICW, tr(L"版本 2.3 · Apache 2.0 许可",
+                                                        L"Version 2.3 · Apache License 2.0"),
                                          SS_LEFT, 34, 60, 544, 22);
         aboutLogTitle_ = makeAboutControl(WC_STATICW, tr(L"更新日志", L"Changelog"), SS_LEFT,
                                           34, 96, 544, 24);
         SendMessageW(aboutLogTitle_, WM_SETFONT, reinterpret_cast<WPARAM>(sectionFont_), TRUE);
-        aboutLog_ = makeAboutControl(WC_STATICW,
-            tr(L"2.2  悬停与开关动画 · 链接悬停样式\n      以 Apache 2.0 许可开源发布\n2.1  深色 / 浅色主题 · 中文 / 英文界面\n      首次启动按系统语言与系统主题自动选择\n      新增关于窗口，可直接打开 GitHub\n2.0  RAR / 7Z 修复 · 视频文件识别 · 界面重做\n1.0  首个版本：修复 MP4 前缀 ZIP",
-               L"2.2  Hover and toggle animations · link hover style\n      Released under the Apache License 2.0\n2.1  Dark / light theme · Chinese / English UI\n      First run follows system language and theme\n      About window with a direct GitHub link\n2.0  RAR / 7Z repair · video detection · redesigned UI\n1.0  First release: repair MP4-prefixed ZIP"),
-            SS_LEFT, 34, 126, 544, 148);
+        aboutLog_ = makeAboutControl(WC_STATICW, aboutLogText().c_str(),
+                                     SS_LEFT, 34, 126, 544, 196);
+        aboutStatus_ = makeAboutControl(WC_STATICW, L"", SS_LEFT | SS_CENTERIMAGE,
+                                        34, 350, 544, 24);
+        SendMessageW(aboutStatus_, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont_), TRUE);
         aboutLicense_ = makeAboutControl(WC_STATICW,
-            tr(L"© 2026 KILL-STAR SX · 以 Apache 2.0 许可开源",
-               L"© 2026 KILL-STAR SX · Open source under the Apache License 2.0"),
-            SS_LEFT, 34, 316, 544, 22);
+            tr(L"© 2026 KILL-STAR SX · Apache 2.0 许可",
+               L"© 2026 KILL-STAR SX · Apache 2.0"),
+            SS_LEFT | SS_CENTERIMAGE, 34, 386, 250, 30);
         SendMessageW(aboutLicense_, WM_SETFONT, reinterpret_cast<WPARAM>(smallFont_), TRUE);
+        aboutUpdateButton_ = makeAboutControl(WC_BUTTONW, tr(L"检查更新", L"Check for updates"),
+                                              BS_OWNERDRAW | WS_TABSTOP, 296, 382, 152, 36, IDC_UPDATE);
         aboutClose_ = makeAboutControl(WC_BUTTONW, tr(L"关闭", L"Close"),
-                                       BS_OWNERDRAW | WS_TABSTOP, 452, 348, 126, 36, IDOK);
+                                       BS_OWNERDRAW | WS_TABSTOP, 458, 382, 126, 36, IDOK);
+        SetWindowSubclass(aboutUpdateButton_, &App::hoverProc, 1, reinterpret_cast<DWORD_PTR>(this));
         SetWindowSubclass(aboutClose_, &App::hoverProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
 
     void updateAboutTexts() {
         if (!about_) return;
         SetWindowTextW(about_, tr(L"关于 · 伪装压缩包修复器", L"About · Disguised Archive Repairer"));
-        SetWindowTextW(aboutVersion_, tr(L"版本 2.2 · Apache 2.0 许可",
-                                         L"Version 2.2 · Apache License 2.0"));
+        SetWindowTextW(aboutVersion_, tr(L"版本 2.3 · Apache 2.0 许可",
+                                         L"Version 2.3 · Apache License 2.0"));
         SetWindowTextW(aboutLogTitle_, tr(L"更新日志", L"Changelog"));
-        SetWindowTextW(aboutLog_,
-            tr(L"2.2  悬停与开关动画 · 链接悬停样式\n      以 Apache 2.0 许可开源发布\n2.1  深色 / 浅色主题 · 中文 / 英文界面\n      首次启动按系统语言与系统主题自动选择\n      新增关于窗口，可直接打开 GitHub\n2.0  RAR / 7Z 修复 · 视频文件识别 · 界面重做\n1.0  首个版本：修复 MP4 前缀 ZIP",
-               L"2.2  Hover and toggle animations · link hover style\n      Released under the Apache License 2.0\n2.1  Dark / light theme · Chinese / English UI\n      First run follows system language and theme\n      About window with a direct GitHub link\n2.0  RAR / 7Z repair · video detection · redesigned UI\n1.0  First release: repair MP4-prefixed ZIP"));
+        SetWindowTextW(aboutLog_, aboutLogText().c_str());
         SetWindowTextW(aboutTitle_, windowTitle());
         SetWindowTextW(aboutLicense_,
-            tr(L"© 2026 KILL-STAR SX · 以 Apache 2.0 许可开源",
-               L"© 2026 KILL-STAR SX · Open source under the Apache License 2.0"));
+            tr(L"© 2026 KILL-STAR SX · Apache 2.0 许可",
+               L"© 2026 KILL-STAR SX · Apache 2.0"));
         SetWindowTextW(aboutClose_, tr(L"关闭", L"Close"));
+        SetWindowTextW(aboutUpdateButton_, tr(L"检查更新", L"Check for updates"));
+        updateAboutStatus();
         InvalidateRect(about_, nullptr, FALSE);
     }
 
@@ -1655,7 +2182,7 @@ private:
         RECT main{};
         GetWindowRect(window_, &main);
         const int width = scale(620);
-        const int height = scale(420);
+        const int height = scale(452);
         const int x = main.left + ((main.right - main.left) - width) / 2;
         const int y = main.top + ((main.bottom - main.top) - height) / 2;
         about_ = CreateWindowExW(WS_EX_DLGMODALFRAME, kAboutClass,
@@ -1697,6 +2224,12 @@ private:
                 SetBkMode(dc, TRANSPARENT);
                 if (control == aboutVersion_ || control == aboutLicense_) {
                     SetTextColor(dc, palette_.muted);
+                } else if (control == aboutStatus_ && updateState_ == UpdateState::Unpublished) {
+                    SetTextColor(dc, palette_.muted);
+                } else if (control == aboutStatus_ &&
+                           (updateState_ == UpdateState::Available || updateState_ == UpdateState::Failed)) {
+                    SetTextColor(dc, updateState_ == UpdateState::Available ? palette_.success
+                                                                            : palette_.error);
                 } else {
                     SetTextColor(dc, palette_.text);
                 }
@@ -1756,6 +2289,14 @@ private:
             case WM_COMMAND:
                 if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
                     DestroyWindow(about_);
+                    return 0;
+                }
+                if (LOWORD(wParam) == IDC_UPDATE) {
+                    CheckForUpdates(true);
+                    return 0;
+                }
+                if (LOWORD(wParam) == IDC_DOWNLOAD) {
+                    openExternalUrl(latestReleaseUrl_.c_str());
                     return 0;
                 }
                 break;
@@ -1842,7 +2383,7 @@ private:
                     return TRUE;
                 }
                 if (draw->CtlID == IDC_THEME || draw->CtlID == IDC_LANGUAGE ||
-                    draw->CtlID == IDC_ABOUT) {
+                    draw->CtlID == IDC_ABOUT || draw->CtlID == IDC_UPDATE) {
                     drawChip(*draw);
                     return TRUE;
                 }
@@ -1864,6 +2405,16 @@ private:
                     case IDC_BROWSE: chooseOutputDirectory(); return 0;
                     case IDC_TRIM:
                         toggleTrim();
+                        return 0;
+                    case IDC_THREADS:
+                        showThreadMenu();
+                        return 0;
+                    case IDC_UPDATE:
+                        if (updateState_ == UpdateState::Available && !latestReleaseUrl_.empty()) {
+                            openExternalUrl(latestReleaseUrl_.c_str());
+                        } else {
+                            CheckForUpdates(true);
+                        }
                         return 0;
                     case IDC_THEME: toggleTheme(); return 0;
                     case IDC_LANGUAGE: toggleLanguage(); return 0;
@@ -1927,6 +2478,16 @@ private:
             case WM_APP_FINISHED:
                 finishBatch();
                 return 0;
+            case WM_APP_UPDATE_CHECK: {
+                if (updateWorker_) {
+                    WaitForSingleObject(updateWorker_, INFINITE);
+                    CloseHandle(updateWorker_);
+                    updateWorker_ = nullptr;
+                }
+                const auto state = static_cast<UpdateState>(wParam);
+                setUpdateStatus(state, updateResultMessage_);
+                return 0;
+            }
             case WM_CLOSE:
                 if (working_) {
                     closeWhenDone_ = true;
@@ -1976,6 +2537,7 @@ private:
     HWND outputEdit_ = nullptr;
     HWND browseButton_ = nullptr;
     HWND trimCheck_ = nullptr;
+    HWND threadsButton_ = nullptr;
     HWND list_ = nullptr;
     HWND listHeader_ = nullptr;
     HWND emptyText_ = nullptr;
@@ -1993,20 +2555,37 @@ private:
     HWND aboutVersion_ = nullptr;
     HWND aboutLogTitle_ = nullptr;
     HWND aboutLog_ = nullptr;
+    HWND aboutStatus_ = nullptr;
     HWND aboutLicense_ = nullptr;
+    HWND aboutUpdateButton_ = nullptr;
     HWND aboutClose_ = nullptr;
     bool aboutLinkHover_ = false;
     float togglePos_ = 1.0f;
     std::vector<HoverState> hoverStates_;
+
+    UpdateState updateState_ = UpdateState::Idle;
+    std::wstring updateStatusText_;
+    std::wstring updateResultMessage_;
+    std::wstring latestVersion_;
+    std::wstring latestReleaseUrl_;
+    HANDLE updateWorker_ = nullptr;
+    bool updateChecking_ = false;
+    HWND updateButton_ = nullptr;
 
     CRITICAL_SECTION lock_{};
     HANDLE worker_ = nullptr;
     volatile LONG cancel_ = 0;
     std::vector<FileItem> items_;
     std::vector<size_t> queue_;
+    ziprepair::Options::ThreadMode threadMode_ = ziprepair::Options::ThreadMode::Balanced;
+    uint64_t batchStartTick_ = 0;
+    int64_t totalWork_ = 0;
+    int64_t copiedTotal_ = 0;
+    size_t runningCount_ = 0;
     size_t completed_ = 0;
     size_t succeeded_ = 0;
     size_t failed_ = 0;
+    size_t cancelled_ = 0;
 };
 
 } // namespace

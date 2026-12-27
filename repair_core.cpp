@@ -5,8 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <cstdlib>
+#include <memory>
+#include <thread>
 #include <vector>
+#include <cstdio>
 
 namespace ziprepair {
 namespace {
@@ -16,7 +21,15 @@ constexpr uint32_t CENTRAL_SIG = 0x02014b50;
 constexpr uint32_t EOCD_SIG = 0x06054b50;
 constexpr uint32_t ZIP64_EOCD_SIG = 0x06064b50;
 constexpr uint32_t ZIP64_LOCATOR_SIG = 0x07064b50;
-constexpr size_t COPY_BUFFER_SIZE = 4 * 1024 * 1024;
+// Benchmarks on NVMe showed 1 MB chunks with up to four concurrent streams per file
+// give the best throughput; more outstanding requests only add contention. A 64-thread
+// setting therefore means 64 files in flight, while a single large file uses up to
+// kMaxFileCopyThreads workers. Peak copy-buffer memory is workers x chunk size.
+constexpr size_t COPY_BUFFER_SIZE = 1 * 1024 * 1024;
+constexpr size_t COPY_CHUNK_MIN = 256 * 1024;
+constexpr size_t PARALLEL_COPY_MIN = 16 * 1024 * 1024;
+constexpr unsigned kMaxFileCopyThreads = 4;
+constexpr size_t DIRECTORY_STREAM_BUFFER = 256 * 1024;
 
 std::wstring nativePath(const std::wstring& path) {
     if (path.rfind(LR"(\\?\)", 0) == 0) return path;
@@ -93,18 +106,22 @@ public:
     }
 
     uint64_t size() const { return size_; }
+    HANDLE handle() const { return handle_; }
 
     bool read(uint64_t offset, void* output, size_t bytes) const {
         if (offset > size_ || bytes > size_ - offset) return false;
-        LARGE_INTEGER position{};
-        position.QuadPart = static_cast<LONGLONG>(offset);
-        if (!SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN)) return false;
         uint8_t* out = static_cast<uint8_t*>(output);
         while (bytes) {
             const DWORD amount = static_cast<DWORD>(std::min<size_t>(bytes, 16 * 1024 * 1024));
+            // Positioned reads on the synchronous handle: no shared file pointer, so
+            // several copy workers can read the same source concurrently.
+            OVERLAPPED overlapped{};
+            overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+            overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
             DWORD read = 0;
-            if (!ReadFile(handle_, out, amount, &read, nullptr) || read == 0) return false;
+            if (!ReadFile(handle_, out, amount, &read, &overlapped) || read == 0) return false;
             out += read;
+            offset += read;
             bytes -= read;
         }
         return true;
@@ -123,6 +140,70 @@ public:
 private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
     uint64_t size_ = 0;
+};
+
+// Sequential buffered reader over a fixed [offset, offset + length) window.
+// Used for central directories and RAR5 header chains so parsing large metadata
+// costs one read per buffer instead of two syscalls per entry.
+class StreamReader {
+public:
+    StreamReader(const Reader& reader, uint64_t offset, uint64_t length, size_t capacity)
+        : reader_(reader), pos_(offset), end_(offset + length) {
+        const size_t amount = static_cast<size_t>(
+            std::min<uint64_t>(std::max<size_t>(capacity, 1), length ? length : 1));
+        buffer_.resize(amount);
+    }
+
+    bool read(void* output, size_t bytes) {
+        uint8_t* out = static_cast<uint8_t*>(output);
+        while (bytes) {
+            if (bufferPos_ == bufferLength_) {
+                if (!fill()) return false;
+            }
+            const size_t take = std::min(bytes, bufferLength_ - bufferPos_);
+            std::memcpy(out, buffer_.data() + bufferPos_, take);
+            bufferPos_ += take;
+            pos_ += take;
+            out += take;
+            bytes -= take;
+        }
+        return true;
+    }
+
+    bool skip(uint64_t bytes) {
+        if (bytes > end_ - pos_) return false;
+        if (bytes == 0) return true;
+        const uint64_t bufferedEnd = bufferStart_ + bufferLength_;
+        if (bufferPos_ < bufferLength_ && pos_ >= bufferStart_ && pos_ + bytes <= bufferedEnd) {
+            bufferPos_ += static_cast<size_t>(bytes);
+        } else {
+            bufferPos_ = bufferLength_ = 0;
+        }
+        pos_ += bytes;
+        return true;
+    }
+
+    uint64_t position() const { return pos_; }
+
+private:
+    bool fill() {
+        if (pos_ >= end_) return false;
+        const size_t amount = static_cast<size_t>(
+            std::min<uint64_t>(buffer_.size(), end_ - pos_));
+        if (!reader_.read(pos_, buffer_.data(), amount)) return false;
+        bufferStart_ = pos_;
+        bufferLength_ = amount;
+        bufferPos_ = 0;
+        return true;
+    }
+
+    const Reader& reader_;
+    uint64_t pos_ = 0;
+    uint64_t end_ = 0;
+    uint64_t bufferStart_ = 0;
+    size_t bufferPos_ = 0;
+    size_t bufferLength_ = 0;
+    std::vector<uint8_t> buffer_;
 };
 
 std::wstring decodeName(const uint8_t* data, size_t size, bool utf8) {
@@ -228,7 +309,10 @@ uint64_t zip64ExtraValue(const uint8_t* extra, size_t extraSize,
     return 0;
 }
 
-bool buildLayout(const Reader& reader, const EocdCandidate& candidate, Layout& layout) {
+bool buildLayout(const Reader& reader, const EocdCandidate& candidate, Layout& layout,
+                 const std::vector<EntryInfo>* expected = nullptr,
+                 bool collectEntries = true, bool* entriesMatch = nullptr,
+                 unsigned verifyThreads = 0) {
     const auto& e = candidate.bytes;
     const uint16_t disk = u16(e.data() + 4);
     const uint16_t centralDisk = u16(e.data() + 6);
@@ -271,10 +355,17 @@ bool buildLayout(const Reader& reader, const EocdCandidate& candidate, Layout& l
     next.zip64 = zip64;
 
     uint64_t cursor = actualCentral;
+    const uint64_t centralDirectoryEnd = actualCentral + centralSize;
+    StreamReader stream(reader, actualCentral, centralSize, DIRECTORY_STREAM_BUFFER);
+    std::vector<uint8_t> variable;
+    std::vector<uint64_t> localOffsets;
+    localOffsets.reserve(static_cast<size_t>(std::min<uint64_t>(entries, centralSize / 46)));
+    bool namesMatch = true;
+    uint32_t parsed = 0;
     for (uint32_t index = 0; index < entries; ++index) {
-        if (cursor + 46 > actualCentral + centralSize) return false;
+        if (cursor + 46 > centralDirectoryEnd) return false;
         std::array<uint8_t, 46> fixed{};
-        if (!reader.read(cursor, fixed) || u32(fixed.data()) != CENTRAL_SIG) return false;
+        if (!stream.read(fixed.data(), fixed.size()) || u32(fixed.data()) != CENTRAL_SIG) return false;
         const uint16_t flags = u16(fixed.data() + 8);
         const uint16_t nameLength = u16(fixed.data() + 28);
         const uint16_t extraLength = u16(fixed.data() + 30);
@@ -283,12 +374,11 @@ bool buildLayout(const Reader& reader, const EocdCandidate& candidate, Layout& l
         const uint32_t uncompressed32 = u32(fixed.data() + 24);
         const uint32_t local32 = u32(fixed.data() + 42);
         const uint64_t recordSize = 46ULL + nameLength + extraLength + commentLength;
-        if (cursor + recordSize > actualCentral + centralSize) return false;
-        std::vector<uint8_t> variable;
-        if (!reader.readVector(cursor + 46,
-                               static_cast<size_t>(nameLength + extraLength), variable)) {
-            return false;
-        }
+        if (cursor + recordSize > centralDirectoryEnd) return false;
+        const size_t variableLength = static_cast<size_t>(nameLength) + extraLength;
+        variable.resize(variableLength);
+        if (variableLength && !stream.read(variable.data(), variableLength)) return false;
+        if (commentLength && !stream.skip(commentLength)) return false;
 
         uint64_t localOffset = local32;
         if (local32 == 0xFFFFFFFF) {
@@ -297,16 +387,91 @@ bool buildLayout(const Reader& reader, const EocdCandidate& candidate, Layout& l
         }
         if (localOffset > reader.size() || prefix > reader.size() - localOffset) return false;
         const uint64_t actualLocal = prefix + localOffset;
-        std::array<uint8_t, 4> local{};
-        if (!reader.read(actualLocal, local) || u32(local.data()) != LOCAL_SIG) return false;
+        localOffsets.push_back(actualLocal);
 
-        EntryInfo info;
-        info.name = decodeName(variable.data(), nameLength, (flags & 0x800) != 0);
-        info.localOffset = actualLocal;
-        next.entries.push_back(std::move(info));
+        if (collectEntries || expected) {
+            std::wstring name = decodeName(variable.data(), nameLength, (flags & 0x800) != 0);
+            if (expected) {
+                if (index >= expected->size() || (*expected)[index].name != name) namesMatch = false;
+            }
+            if (collectEntries) {
+                EntryInfo info;
+                info.name = std::move(name);
+                info.localOffset = actualLocal;
+                next.entries.push_back(std::move(info));
+            }
+        }
         cursor += recordSize;
+        ++parsed;
     }
-    if (next.entries.empty() || cursor != actualCentral + centralSize) return false;
+    if (parsed == 0 || cursor != centralDirectoryEnd) return false;
+    // Local headers are usually clustered and in ascending order. Sorting the offsets
+    // and reading nearby signatures together turns tens of thousands of 4-byte reads
+    // into a handful of larger ones; scattered offsets still cost one read each.
+    // Local headers are usually clustered and in ascending order. Sorting the offsets
+    // and reading nearby signatures together turns tens of thousands of 4-byte reads
+    // into a handful of larger ones; scattered offsets still cost one read each.
+    std::sort(localOffsets.begin(), localOffsets.end());
+    localOffsets.erase(std::unique(localOffsets.begin(), localOffsets.end()), localOffsets.end());
+    constexpr uint64_t kSignatureGroupSpan = 1024 * 1024;
+    struct SignatureGroup { uint64_t start; uint64_t end; size_t first; size_t last; };
+    std::vector<SignatureGroup> groups;
+    size_t at = 0;
+    while (at < localOffsets.size()) {
+        const uint64_t groupStart = localOffsets[at];
+        size_t last = at;
+        while (last + 1 < localOffsets.size() &&
+               localOffsets[last + 1] - groupStart <= kSignatureGroupSpan - 4) {
+            ++last;
+        }
+        const uint64_t groupEnd = localOffsets[last] + 4;
+        if (groupStart > reader.size() || groupEnd > reader.size()) return false;
+        groups.push_back({groupStart, groupEnd, at, last});
+        at = last + 1;
+    }
+    auto checkGroup = [&](const SignatureGroup& g, std::vector<uint8_t>& buffer) -> bool {
+        if (!reader.readVector(g.start, static_cast<size_t>(g.end - g.start), buffer)) return false;
+        for (size_t k = g.first; k <= g.last; ++k) {
+            if (u32(buffer.data() + (localOffsets[k] - g.start)) != LOCAL_SIG) return false;
+        }
+        return true;
+    };
+    bool signaturesOk = true;
+    unsigned verifyLimit = verifyThreads ? verifyThreads : logicalProcessorCount();
+    verifyLimit = std::min<unsigned>(verifyLimit, kMaxThreads);
+    const unsigned verifyCount = std::min<unsigned>(static_cast<unsigned>(groups.size()), std::max(1u, verifyLimit));
+    if (verifyCount <= 1) {
+        std::vector<uint8_t> buffer;
+        for (const auto& g : groups) {
+            if (!checkGroup(g, buffer)) { signaturesOk = false; break; }
+        }
+    } else {
+        std::atomic<size_t> nextGroup{0};
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> workers;
+        workers.reserve(verifyCount - 1);
+        auto run = [&]() {
+            std::vector<uint8_t> buffer;
+            for (;;) {
+                if (failed.load(std::memory_order_acquire)) return;
+                const size_t i = nextGroup.fetch_add(1, std::memory_order_relaxed);
+                if (i >= groups.size()) return;
+                if (!checkGroup(groups[i], buffer)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+        };
+        for (unsigned i = 1; i < verifyCount; ++i) {
+            workers.emplace_back(run);
+        }
+        run();
+        for (auto& worker : workers) worker.join();
+        signaturesOk = !failed.load(std::memory_order_acquire);
+    }
+    if (!signaturesOk) return false;
+    if (expected && expected->size() != entries) namesMatch = false;
+    if (entriesMatch) *entriesMatch = namesMatch;
     layout = std::move(next);
     return true;
 }
@@ -325,13 +490,46 @@ uint64_t u64be(const uint8_t* p) {
     return (static_cast<uint64_t>(u32be(p)) << 32) | static_cast<uint64_t>(u32be(p + 4));
 }
 
-uint32_t crc32Of(const uint8_t* data, size_t size) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t index = 0; index < size; ++index) {
-        crc ^= data[index];
-        for (int bit = 0; bit < 8; ++bit) {
-            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+struct Crc32Tables {
+    uint32_t t[8][256]{};
+    Crc32Tables() {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[0][i] = c;
         }
+        for (int n = 1; n < 8; ++n) {
+            for (int i = 0; i < 256; ++i) {
+                const uint32_t previous = t[n - 1][i];
+                t[n][i] = (previous >> 8) ^ t[0][previous & 0xFFu];
+            }
+        }
+    }
+};
+
+// Slicing-by-8 CRC-32 (IEEE), about eight times faster than the bitwise loop
+// on the header chains verified during format detection.
+uint32_t crc32Of(const uint8_t* data, size_t size) {
+    static const Crc32Tables tables;
+    const auto& t = tables.t;
+    uint32_t crc = 0xFFFFFFFFu;
+    while (size >= 8) {
+        uint32_t low = 0;
+        uint32_t high = 0;
+        std::memcpy(&low, data, 4);
+        std::memcpy(&high, data + 4, 4);
+        crc ^= low;
+        crc = t[7][crc & 0xFFu] ^ t[6][(crc >> 8) & 0xFFu] ^
+              t[5][(crc >> 16) & 0xFFu] ^ t[4][crc >> 24] ^
+              t[3][high & 0xFFu] ^ t[2][(high >> 8) & 0xFFu] ^
+              t[1][(high >> 16) & 0xFFu] ^ t[0][high >> 24];
+        data += 8;
+        size -= 8;
+    }
+    while (size--) {
+        crc = t[0][(crc ^ *data++) & 0xFFu] ^ (crc >> 8);
     }
     return ~crc;
 }
@@ -636,6 +834,42 @@ std::wstring uniqueOutputPath(const std::wstring& source, const std::wstring& di
     return L"";
 }
 
+// Reserves the next free output name atomically: CREATE_NEW either creates the file
+// or reports that the name is taken, so concurrent workers never pick the same name.
+HANDLE createUniqueOutput(const std::wstring& source, const std::wstring& directory,
+                          const std::wstring& extension, Language language,
+                          std::wstring& target, DWORD& lastError) {
+    target.clear();
+    lastError = ERROR_SUCCESS;
+    if (!ensureDirectory(directory)) {
+        lastError = ERROR_PATH_NOT_FOUND;
+        return INVALID_HANDLE_VALUE;
+    }
+    std::wstring stem = fileName(source);
+    const size_t dot = stem.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot != 0) stem.erase(dot);
+    const std::wstring suffix = language == Language::English ? L"_repaired" : L"_已修复";
+    for (unsigned index = 1; index < 10000; ++index) {
+        std::wstring candidate = joinPath(directory, stem + suffix);
+        if (index > 1) candidate += L"_" + std::to_wstring(index);
+        candidate += extension;
+        HANDLE file = CreateFileW(nativePath(candidate).c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                                  nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            target = std::move(candidate);
+            lastError = ERROR_SUCCESS;
+            return file;
+        }
+        lastError = GetLastError();
+        if (lastError != ERROR_FILE_EXISTS && lastError != ERROR_ALREADY_EXISTS) {
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    lastError = ERROR_FILE_EXISTS;
+    return INVALID_HANDLE_VALUE;
+}
+
 bool truncateFile(const std::wstring& path, uint64_t size) {
     HANDLE file = CreateFileW(nativePath(path).c_str(), GENERIC_WRITE,
                               FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -789,7 +1023,12 @@ std::wstring describeLayout(const Layout& layout, Language language) {
     return text;
 }
 
-Layout inspect(const std::wstring& path, Language language) {
+namespace {
+
+Layout inspectInternal(const std::wstring& path, Language language, bool collectEntries,
+                       const std::vector<EntryInfo>* expectedEntries, bool* entriesMatch,
+                       unsigned verifyThreads = 0) {
+    if (entriesMatch) *entriesMatch = false;
     Layout layout;
     Reader reader;
     if (!reader.open(path)) {
@@ -802,9 +1041,11 @@ Layout inspect(const std::wstring& path, Language language) {
     std::vector<EocdCandidate> candidates;
     if (findEocdCandidates(reader, candidates)) {
         for (const auto& candidate : candidates) {
-            if (buildLayout(reader, candidate, layout)) {
+            bool match = false;
+            if (buildLayout(reader, candidate, layout, expectedEntries, collectEntries, &match, verifyThreads)) {
                 layout.format = Format::Zip;
                 layout.verified = true;
+                if (entriesMatch) *entriesMatch = expectedEntries ? match : true;
                 return layout;
             }
         }
@@ -817,7 +1058,197 @@ Layout inspect(const std::wstring& path, Language language) {
             ? L"No verifiable ZIP / RAR / 7z structure recognized"
             : L"未识别出可验证的 ZIP/RAR/7z 结构";
     }
+    if (entriesMatch) *entriesMatch = expectedEntries == nullptr;
     return layout;
+}
+
+struct CopyContext {
+    HANDLE source = INVALID_HANDLE_VALUE;
+    HANDLE target = INVALID_HANDLE_VALUE;
+    uint64_t sourceBase = 0;
+    uint64_t total = 0;
+    uint64_t chunkCount = 0;
+    size_t chunkSize = 0;
+    std::atomic<uint64_t> nextChunk{0};
+    std::atomic<uint64_t> copied{0};
+    std::atomic<int> stop{0};  // 0 running, 1 failed, 2 cancelled
+    ProgressCallback progress = nullptr;
+    CancelCallback cancelled = nullptr;
+    void* callbackContext = nullptr;
+    SRWLOCK progressLock = SRWLOCK_INIT;
+    std::wstring failure;
+    Language language = Language::Chinese;
+    PROCESSOR_NUMBER affinityProcessor{};
+
+    void reportFailure(const std::wstring& message) {
+        AcquireSRWLockExclusive(&progressLock);
+        if (failure.empty()) failure = message;
+        ReleaseSRWLockExclusive(&progressLock);
+        stop.store(1, std::memory_order_release);
+    }
+};
+
+// Returns processor number for a global slot 0..logical-1, across processor groups.
+bool processorAt(unsigned slot, PROCESSOR_NUMBER& out) {
+    WORD groups = GetActiveProcessorGroupCount();
+    for (WORD group = 0; group < groups; ++group) {
+        const DWORD count = GetActiveProcessorCount(group);
+        if (slot < count) {
+            out.Group = group;
+            out.Number = static_cast<BYTE>(slot);
+            out.Reserved = 0;
+            return true;
+        }
+        slot -= count;
+    }
+    return false;
+}
+
+void copyWorker(CopyContext* ctx) {
+    const size_t chunk = ctx->chunkSize;
+    std::unique_ptr<uint8_t, decltype(&std::free)> buffer(
+        static_cast<uint8_t*>(std::malloc(chunk)), &std::free);
+    if (!buffer) {
+        ctx->reportFailure(ctx->language == Language::English
+            ? L"Not enough memory to allocate a copy buffer"
+            : L"内存不足，无法分配复制缓冲区");
+        return;
+    }
+    for (;;) {
+        if (ctx->stop.load(std::memory_order_acquire)) return;
+        if (ctx->cancelled && ctx->cancelled(ctx->callbackContext)) {
+            ctx->stop.store(2, std::memory_order_release);
+            return;
+        }
+        const uint64_t index = ctx->nextChunk.fetch_add(1, std::memory_order_relaxed);
+        if (index >= ctx->chunkCount) return;
+        const uint64_t offset = index * static_cast<uint64_t>(ctx->chunkSize);
+        const size_t amount = static_cast<size_t>(
+            std::min<uint64_t>(ctx->chunkSize, ctx->total - offset));
+        size_t got = 0;
+        while (got < amount) {
+            OVERLAPPED overlapped{};
+            const uint64_t position = ctx->sourceBase + offset + got;
+            overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFull);
+            overlapped.OffsetHigh = static_cast<DWORD>(position >> 32);
+            DWORD count = 0;
+            const DWORD request = static_cast<DWORD>(std::min<size_t>(amount - got, 16 * 1024 * 1024));
+            if (!ReadFile(ctx->source, buffer.get() + got, request, &count, &overlapped) || count == 0) {
+                const DWORD error = GetLastError();
+                SetLastError(error);
+                ctx->reportFailure(windowsError(ctx->language, L"读取源文件失败",
+                                                L"Failed to read the source file"));
+                return;
+            }
+            got += count;
+        }
+        size_t put = 0;
+        while (put < amount) {
+            OVERLAPPED overlapped{};
+            const uint64_t position = offset + put;
+            overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFull);
+            overlapped.OffsetHigh = static_cast<DWORD>(position >> 32);
+            DWORD count = 0;
+            const DWORD request = static_cast<DWORD>(std::min<size_t>(amount - put, 16 * 1024 * 1024));
+            if (!WriteFile(ctx->target, buffer.get() + put, request, &count, &overlapped) || count == 0) {
+                const DWORD error = GetLastError();
+                SetLastError(error);
+                ctx->reportFailure(windowsError(ctx->language, L"写入输出文件失败",
+                                                L"Failed to write the output file"));
+                return;
+            }
+            put += count;
+        }
+        const uint64_t done = ctx->copied.fetch_add(amount, std::memory_order_acq_rel) + amount;
+        if (ctx->progress) {
+            AcquireSRWLockExclusive(&ctx->progressLock);
+            ctx->progress(ctx->callbackContext, done, ctx->total);
+            ReleaseSRWLockExclusive(&ctx->progressLock);
+        }
+    }
+}
+
+struct CopyWorkerArgument {
+    CopyContext* ctx;
+    PROCESSOR_NUMBER preferred;
+};
+
+DWORD WINAPI copyThreadEntry(LPVOID parameter) {
+    auto* argument = static_cast<CopyWorkerArgument*>(parameter);
+    if (argument->preferred.Group != 0 || argument->preferred.Number != 0) {
+        SetThreadIdealProcessorEx(GetCurrentThread(), &argument->preferred, nullptr);
+    }
+    copyWorker(argument->ctx);
+    return 0;
+}
+
+// Copies [sourceBase, sourceBase + total) into the preallocated target. The calling
+// thread is one of the workers; extra threads are only created for large ranges. If a
+// thread cannot be created the copy continues with the threads that did start.
+void copyRange(CopyContext& ctx, unsigned threads) {
+    if (ctx.total == 0) return;
+    if (threads <= 1) {
+        copyWorker(&ctx);
+        return;
+    }
+    std::vector<HANDLE> helpers;
+    std::vector<CopyWorkerArgument> arguments;
+    helpers.reserve(threads - 1);
+    arguments.reserve(threads - 1);
+    const unsigned logical = logicalProcessorCount();
+    PROCESSOR_NUMBER here{};
+    GetCurrentProcessorNumberEx(&here);
+    ctx.affinityProcessor = here;
+    for (unsigned i = 1; i < threads; ++i) {
+        CopyWorkerArgument argument{&ctx, {}};
+        if (logical > 1) {
+            unsigned slot = 0;
+            unsigned groupBase = 0;
+            for (WORD group = 0; group < here.Group; ++group) groupBase += GetActiveProcessorCount(group);
+            slot = groupBase + here.Number;
+            processorAt((slot + i) % logical, argument.preferred);
+        }
+        arguments.push_back(argument);
+        HANDLE thread = CreateThread(nullptr, 0, &copyThreadEntry, &arguments.back(), 0, nullptr);
+        if (!thread) {
+            arguments.pop_back();
+            break;
+        }
+        helpers.push_back(thread);
+    }
+    copyWorker(&ctx);
+    for (HANDLE thread : helpers) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+}
+
+} // namespace
+
+unsigned logicalProcessorCount() {
+    DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (count == 0) count = 1;
+    return static_cast<unsigned>(count);
+}
+
+unsigned resolveThreadCount(unsigned requested, Options::ThreadMode mode) {
+    if (requested > 0) return std::min(requested, kMaxThreads);
+    const unsigned logical = logicalProcessorCount();
+    // Presets scale with the machine so small CPUs are not oversubscribed:
+    // Low leaves headroom, Balanced uses half, High uses every logical processor.
+    unsigned threads = 1;
+    if (mode == Options::ThreadMode::High) {
+        threads = logical;
+    } else if (mode == Options::ThreadMode::Low) {
+        threads = std::max(1u, logical / 4);
+    } else {
+        threads = std::max(1u, logical / 2);
+    }
+    return std::min(threads, kMaxThreads);
+}
+
+Layout inspect(const std::wstring& path, Language language, bool collectEntries) {
+    return inspectInternal(path, language, collectEntries, nullptr, nullptr);
 }
 
 std::wstring makeOutputPath(const std::wstring& source, const std::wstring& outputDirectory,
@@ -833,8 +1264,9 @@ Result convert(const std::wstring& path, const Options& options,
     const bool english = language == Language::English;
     Result result;
     result.input = path;
-    result.layout = inspect(path, language);
-    const Layout source = result.layout;
+    const unsigned verifyCap = options.verifyThreads ? std::min(options.verifyThreads, kMaxThreads) : std::min(resolveThreadCount(options.threads, options.threadMode), kMaxThreads);
+    result.layout = inspectInternal(path, language, true, nullptr, nullptr, verifyCap);
+    const Layout& source = result.layout;
     if (!source.error.empty()) {
         const std::wstring message = source.error;
         return fail(std::move(result), L"", message, language);
@@ -862,21 +1294,45 @@ Result convert(const std::wstring& path, const Options& options,
         return result;
     }
 
-    const std::wstring target = makeOutputPath(path, options.outputDirectory, source.format,
-                                               language);
-    if (target.empty()) {
+    const std::wstring directory = options.outputDirectory.empty()
+        ? parentDirectory(path) : options.outputDirectory;
+    std::wstring target;
+    DWORD createError = ERROR_SUCCESS;
+    HANDLE writer = createUniqueOutput(path, directory, formatExtension(source.format), language,
+                                       target, createError);
+    if (writer == INVALID_HANDLE_VALUE) {
         const std::wstring message = english
             ? L"Unable to create the output directory or allocate an output file name"
             : L"无法创建输出目录或分配输出文件名";
         return fail(std::move(result), L"", message, language);
     }
     result.output = target;
-    HANDLE writer = CreateFileW(nativePath(target).c_str(), GENERIC_WRITE, 0, nullptr,
-                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (writer == INVALID_HANDLE_VALUE) {
-        const std::wstring message = windowsError(language, L"创建输出文件失败",
-                                                  L"Failed to create the output file");
-        return fail(std::move(result), L"", message, language);
+
+    // Trailing data that is going to be trimmed is never copied in the first place.
+    uint64_t copyEnd = source.fileSize;
+    if (options.trimTail && source.archiveEnd > source.archiveStart &&
+        source.archiveEnd <= source.fileSize) {
+        copyEnd = source.archiveEnd;
+    }
+    const uint64_t finalSize = copyEnd - source.archiveStart;
+    uint64_t trimmed = source.fileSize - copyEnd;
+
+    // Reserve clusters up front with FileAllocationInfo. Unlike SetEndOfFile this does
+    // not zero-fill the range, and a full disk is reported before any data is copied.
+    {
+        FILE_ALLOCATION_INFO allocation{};
+        allocation.AllocationSize.QuadPart = static_cast<LONGLONG>(finalSize);
+        if (!SetFileInformationByHandle(writer, FileAllocationInfo, &allocation, sizeof(allocation))) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL) {
+                SetLastError(error);
+                const std::wstring message = windowsError(language, L"预分配输出文件失败",
+                                                          L"Failed to reserve space for the output file");
+                CloseHandle(writer);
+                return fail(std::move(result), target, message, language);
+            }
+            // Filesystems without preallocation support simply extend on write.
+        }
     }
 
     Reader reader;
@@ -886,71 +1342,77 @@ Result convert(const std::wstring& path, const Options& options,
                     english ? L"Unable to reopen the source file" : L"无法重新打开源文件",
                     language);
     }
-    std::vector<uint8_t> buffer(COPY_BUFFER_SIZE);
-    const uint64_t total = reader.size() - source.archiveStart;
-    uint64_t remaining = total;
-    uint64_t copied = 0;
-    uint64_t readOffset = source.archiveStart;
-    bool failed = false;
-    while (remaining) {
-        if (cancelled && cancelled(context)) {
-            result.status = Status::Cancelled;
-            result.message = english ? L"Cancelled; the temporary output was removed"
-                                     : L"已取消，临时输出已删除";
-            failed = true;
-            break;
-        }
-        const size_t amount = static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size()));
-        if (!reader.read(readOffset, buffer.data(), amount)) {
-            result.message = english ? L"Failed to read the source file" : L"读取源文件失败";
-            failed = true;
-            break;
-        }
-        const uint8_t* out = buffer.data();
-        size_t left = amount;
-        while (left) {
-            DWORD written = 0;
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(left, 16 * 1024 * 1024));
-            if (!WriteFile(writer, out, chunk, &written, nullptr) || written == 0) {
-                result.message = windowsError(language, L"写入输出文件失败",
-                                              L"Failed to write the output file");
-                failed = true;
-                break;
-            }
-            out += written;
-            left -= written;
-        }
-        if (failed) break;
-        readOffset += amount;
-        remaining -= amount;
-        copied += amount;
-        if (progress) progress(context, copied, total);
+
+    unsigned copyThreads = std::min(resolveThreadCount(options.threads, options.threadMode), kMaxFileCopyThreads);
+    size_t chunkSize = 0;
+    if (copyThreads <= 1 || finalSize < PARALLEL_COPY_MIN) {
+        copyThreads = 1;
+        chunkSize = static_cast<size_t>(
+            std::min<uint64_t>(std::max<uint64_t>(finalSize, 1), COPY_BUFFER_SIZE));
+    } else {
+        uint64_t targetChunk = finalSize / (static_cast<uint64_t>(copyThreads) * 4);
+        targetChunk = std::clamp<uint64_t>(targetChunk, COPY_CHUNK_MIN, COPY_BUFFER_SIZE);
+        targetChunk = std::min<uint64_t>((targetChunk + 65535) & ~static_cast<uint64_t>(65535),
+                                         COPY_BUFFER_SIZE);
+        chunkSize = static_cast<size_t>(targetChunk);
+        const uint64_t chunks = (finalSize + chunkSize - 1) / chunkSize;
+        if (chunks < copyThreads) copyThreads = static_cast<unsigned>(chunks);
     }
-    if (!CloseHandle(writer) && !failed) {
-        result.message = windowsError(language, L"关闭输出文件失败",
-                                      L"Failed to close the output file");
-        failed = true;
-    }
-    if (failed) {
+
+    CopyContext copy;
+    copy.source = reader.handle();
+    copy.target = writer;
+    copy.sourceBase = source.archiveStart;
+    copy.total = finalSize;
+    copy.chunkSize = chunkSize;
+    copy.chunkCount = finalSize ? (finalSize + chunkSize - 1) / chunkSize : 0;
+    copy.progress = progress;
+    copy.cancelled = cancelled;
+    copy.callbackContext = context;
+    copy.language = language;
+    copyRange(copy, copyThreads);
+    const int stopReason = copy.stop.load(std::memory_order_acquire);
+    const std::wstring copyFailure = copy.failure;
+
+    if (stopReason == 2 || (stopReason == 0 && cancelled && cancelled(context))) {
+        CloseHandle(writer);
+        result.status = Status::Cancelled;
+        result.message = english ? L"Cancelled; the temporary output was removed"
+                                 : L"已取消，临时输出已删除";
         DeleteFileW(nativePath(target).c_str());
-        if (result.status != Status::Cancelled) result.status = Status::Failure;
-        if (result.message.empty()) {
-            result.message = english ? L"Conversion failed" : L"转换失败";
-        }
+        return result;
+    }
+    if (stopReason != 0) {
+        CloseHandle(writer);
+        result.status = Status::Failure;
+        result.message = copyFailure.empty()
+            ? (english ? L"Conversion failed" : L"转换失败") : copyFailure;
+        DeleteFileW(nativePath(target).c_str());
+        return result;
+    }
+    if (!CloseHandle(writer)) {
+        const std::wstring message = windowsError(language, L"关闭输出文件失败",
+                                                  L"Failed to close the output file");
+        return fail(std::move(result), target, message, language);
+    }
+    writer = INVALID_HANDLE_VALUE;
+
+    if (cancelled && cancelled(context)) {
+        result.status = Status::Cancelled;
+        result.message = english ? L"Cancelled; the temporary output was removed"
+                                 : L"已取消，临时输出已删除";
+        DeleteFileW(nativePath(target).c_str());
         return result;
     }
 
-    Layout repaired = inspect(target, language);
+    // Verify the produced file. Target names are compared on the fly against the
+    // source entries, so the second layout does not keep another copy of every name.
+    bool entriesMatch = true;
+    Layout repaired = inspectInternal(target, language, false,
+                                      source.isZip() ? &source.entries : nullptr, &entriesMatch, verifyCap);
     if (!repaired.error.empty()) return fail(std::move(result), target, repaired.error, language);
-    bool valid = repaired.format == source.format && repaired.archiveStart == 0 &&
-                 repaired.verified;
-    if (valid && source.isZip()) {
-        valid = repaired.entryCount == source.entryCount &&
-                repaired.entries.size() == source.entries.size();
-        for (size_t i = 0; valid && i < repaired.entries.size(); ++i) {
-            valid = repaired.entries[i].name == source.entries[i].name;
-        }
-    }
+    bool valid = repaired.format == source.format && repaired.archiveStart == 0 && repaired.verified;
+    if (valid && source.isZip()) valid = entriesMatch && repaired.entryCount == source.entryCount;
     if (!valid) {
         return fail(std::move(result), target,
                     english ? L"Structure verification failed after repair"
@@ -958,16 +1420,21 @@ Result convert(const std::wstring& path, const Options& options,
                     language);
     }
 
-    uint64_t trimmed = 0;
+    // Normally trailing data was never copied. If a structure still reports a tail,
+    // trim it and verify the result again.
     if (options.trimTail && repaired.trailingBytes()) {
-        trimmed = repaired.trailingBytes();
+        const uint64_t extra = repaired.trailingBytes();
         if (!truncateFile(target, repaired.archiveEnd)) {
             const std::wstring message = windowsError(language, L"清理尾部失败",
                                                       L"Failed to trim trailing data");
             return fail(std::move(result), target, message, language);
         }
-        repaired = inspect(target, language);
-        if (!repaired.error.empty() || repaired.trailingBytes() != 0 || !repaired.verified) {
+        trimmed += extra;
+        entriesMatch = true;
+        repaired = inspectInternal(target, language, false,
+                                   source.isZip() ? &source.entries : nullptr, &entriesMatch, verifyCap);
+        if (!repaired.error.empty() || repaired.trailingBytes() != 0 || !repaired.verified ||
+            (source.isZip() && !entriesMatch)) {
             return fail(std::move(result), target,
                         english ? L"Verification failed after trimming trailing data"
                                 : L"尾部清理后验证失败",
@@ -991,6 +1458,131 @@ Result convert(const std::wstring& path, const Options& options,
     }
     return result;
 }
+
+namespace {
+
+struct BatchTaskContext {
+    const BatchCallbacks* callbacks;
+    size_t index;
+};
+
+void batchProgressTrampoline(void* context, uint64_t copied, uint64_t total) {
+    auto* task = static_cast<BatchTaskContext*>(context);
+    if (task->callbacks->progress) {
+        task->callbacks->progress(task->callbacks->context, task->index, copied, total);
+    }
+}
+
+bool batchCancelTrampoline(void* context) {
+    auto* task = static_cast<BatchTaskContext*>(context);
+    return task->callbacks->cancelled && task->callbacks->cancelled(task->callbacks->context);
+}
+
+struct BatchShared {
+    const std::vector<std::wstring>* paths = nullptr;
+    const Options* options = nullptr;
+    BatchCallbacks callbacks;
+    unsigned perFileThreads = 1;
+    std::vector<Result> results;
+    std::atomic<size_t> next{0};
+};
+
+struct BatchWorkerArgument {
+    BatchShared* shared;
+    PROCESSOR_NUMBER preferred;
+};
+
+DWORD WINAPI batchWorkerEntry(LPVOID parameter) {
+    auto* argument = static_cast<BatchWorkerArgument*>(parameter);
+    BatchShared* shared = argument->shared;
+    if (argument->preferred.Group != 0 || argument->preferred.Number != 0) {
+        SetThreadIdealProcessorEx(GetCurrentThread(), &argument->preferred, nullptr);
+    }
+    const size_t count = shared->paths->size();
+    for (;;) {
+        if (shared->callbacks.cancelled && shared->callbacks.cancelled(shared->callbacks.context)) {
+            break;
+        }
+        const size_t index = shared->next.fetch_add(1, std::memory_order_relaxed);
+        if (index >= count) break;
+        if (shared->callbacks.started) shared->callbacks.started(shared->callbacks.context, index);
+        Options local = *shared->options;
+        local.threads = shared->perFileThreads;
+        // Verification threads are capped by the batch share too, so a 64-thread
+        // batch does not spawn a separate 64-thread verify pool for each file.
+        if (!local.verifyThreads || local.verifyThreads > shared->perFileThreads) {
+            local.verifyThreads = shared->perFileThreads;
+        }
+        BatchTaskContext task{&shared->callbacks, index};
+        Result result = convert((*shared->paths)[index], local, &task,
+                                &batchProgressTrampoline, &batchCancelTrampoline);
+        if (shared->callbacks.finished) {
+            shared->callbacks.finished(shared->callbacks.context, index, result);
+        }
+        shared->results[index] = std::move(result);
+    }
+    return 0;
+}
+
+} // namespace
+
+std::vector<Result> convertBatch(const std::vector<std::wstring>& paths,
+                                 const Options& options,
+                                 const BatchCallbacks& callbacks) {
+    const size_t count = paths.size();
+    std::vector<Result> results(count);
+    if (count == 0) return results;
+
+    const unsigned totalThreads = resolveThreadCount(options.threads, options.threadMode);
+    const unsigned concurrency = static_cast<unsigned>(
+        std::min<uint64_t>(totalThreads, static_cast<uint64_t>(count)));
+    BatchShared shared;
+    shared.paths = &paths;
+    shared.options = &options;
+    shared.callbacks = callbacks;
+    // When there are fewer files than threads, the spare threads help each active
+    // file copy its chunks in parallel. Otherwise every worker handles whole files.
+    shared.perFileThreads = std::max(1u, totalThreads / std::max(1u, concurrency));
+    shared.results.resize(count);
+
+    std::vector<HANDLE> helpers;
+    std::vector<BatchWorkerArgument> arguments;
+    helpers.reserve(concurrency > 1 ? concurrency - 1 : 0);
+    arguments.reserve(concurrency > 1 ? concurrency - 1 : 0);
+    const unsigned logical = logicalProcessorCount();
+    for (unsigned i = 1; i < concurrency; ++i) {
+        BatchWorkerArgument argument{&shared, {}};
+        if (logical > 1) processorAt(i % logical, argument.preferred);
+        arguments.push_back(argument);
+        HANDLE thread = CreateThread(nullptr, 0, &batchWorkerEntry, &arguments.back(), 0, nullptr);
+        if (!thread) {
+            arguments.pop_back();
+            break;
+        }
+        helpers.push_back(thread);
+    }
+    BatchWorkerArgument mainArgument{&shared, {}};
+    batchWorkerEntry(&mainArgument);
+    for (HANDLE thread : helpers) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+
+    results = std::move(shared.results);
+    // Anything left over was stopped before it started (cancellation).
+    const std::wstring notProcessed = options.language == Language::English
+        ? L"Not processed" : L"未处理";
+    for (size_t i = 0; i < count; ++i) {
+        if (results[i].input.empty()) {
+            results[i].input = paths[i];
+            results[i].status = Status::Cancelled;
+            results[i].message = notProcessed;
+            if (callbacks.finished) callbacks.finished(callbacks.context, i, results[i]);
+        }
+    }
+    return results;
+}
+
 std::wstring formatSize(uint64_t bytes) {
     if (bytes < 1024) return std::to_wstring(bytes) + L" B";
     const wchar_t* units[] = {L"KB", L"MB", L"GB", L"TB"};

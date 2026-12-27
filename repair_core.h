@@ -66,7 +66,15 @@ struct Options {
     std::wstring outputDirectory;
     bool trimTail = true;
     Language language = Language::Chinese;
+    // 0 = automatic (see ThreadMode); 1..kMaxThreads = explicit worker count.
+    unsigned threads = 0;
+    // Preset used when threads == 0. Ignored when threads is set explicitly.
+    enum class ThreadMode { Balanced, High, Low } threadMode = ThreadMode::Balanced;
+    // Upper bound for threads used to verify archive signatures (0 = all logical).
+    unsigned verifyThreads = 0;
 };
+
+constexpr unsigned kMaxThreads = 64;
 
 enum class Status { Success, NoConversion, Cancelled, Failure };
 
@@ -81,12 +89,33 @@ struct Result {
 using ProgressCallback = void (*)(void* context, uint64_t copied, uint64_t total);
 using CancelCallback = bool (*)(void* context);
 
-Layout inspect(const std::wstring& path, Language language = Language::Chinese);
+// collectEntries = false skips decoding and storing entry names (the count is still reported).
+Layout inspect(const std::wstring& path, Language language = Language::Chinese,
+               bool collectEntries = true);
+// Returns the effective worker count for a requested value (0 = automatic preset).
+unsigned resolveThreadCount(unsigned requested, Options::ThreadMode mode = Options::ThreadMode::Balanced);
+// Total logical processors visible to the process, across all processor groups.
+unsigned logicalProcessorCount();
 Result convert(const std::wstring& path,
                const Options& options,
                void* context = nullptr,
                ProgressCallback progress = nullptr,
                CancelCallback cancelled = nullptr);
+
+struct BatchCallbacks {
+    void* context = nullptr;
+    void (*started)(void* context, size_t index) = nullptr;
+    void (*progress)(void* context, size_t index, uint64_t copied, uint64_t total) = nullptr;
+    void (*finished)(void* context, size_t index, const Result& result) = nullptr;
+    bool (*cancelled)(void* context) = nullptr;
+};
+
+// Converts all paths with a bounded worker pool. Results are in the same order as paths.
+// Each worker runs one file at a time; when there are fewer files than threads, the
+// remaining threads help copy large files in parallel chunks.
+std::vector<Result> convertBatch(const std::vector<std::wstring>& paths,
+                                 const Options& options,
+                                 const BatchCallbacks& callbacks = BatchCallbacks{});
 std::wstring makeOutputPath(const std::wstring& source,
                             const std::wstring& outputDirectory,
                             Format format = Format::Zip,

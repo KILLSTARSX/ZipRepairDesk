@@ -1,6 +1,8 @@
 param(
   [string]$Toolchain = "",
-  [switch]$WithCli
+  [switch]$WithCli,
+  [switch]$Sign,
+  [string]$CertThumbprint = $env:CODESIGN_THUMBPRINT
 )
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
@@ -32,16 +34,28 @@ $AnchoredResourceObject = Join-Path $PSScriptRoot ".tmp\resources-anchored.o"
 if (-not $?) { throw "Resource anchoring failed." }
 Write-Host "RESOURCE_OK"
 
-$Common = @("-std=c++17", "-Oz", "-DUNICODE", "-D_UNICODE", "-DNDEBUG", "-static", "-static-libgcc", "-static-libstdc++", "-ffunction-sections", "-fdata-sections", "-fno-exceptions", "-fno-rtti", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-Wl,--gc-sections")
+$Common = @("-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE", "-DNDEBUG", "-static", "-static-libgcc", "-static-libstdc++", "-ffunction-sections", "-fdata-sections", "-fno-exceptions", "-fno-rtti", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-Wl,--gc-sections")
 if ($WithCli) {
   & $Gpp @Common -municode -mconsole "repair_cli.cpp" "repair_core.cpp" -o "dist\ZipRepairDesk-CLI.exe" -s -luser32
   if (-not $?) { throw "Build step failed." }
 }
 
-$Libraries = @("-lgdiplus", "-lcomctl32", "-lwindowscodecs", "-ldwmapi", "-lshell32", "-lole32", "-luuid", "-lshlwapi", "-lshcore", "-lgdi32", "-luser32", "-ladvapi32", "-luxtheme", "-lmsimg32", "-lcomdlg32")
+$Libraries = @("-lgdiplus", "-lcomctl32", "-lwindowscodecs", "-ldwmapi", "-lshell32", "-lole32", "-luuid", "-lshlwapi", "-lshcore", "-lgdi32", "-luser32", "-ladvapi32", "-luxtheme", "-lmsimg32", "-lcomdlg32", "-lwinhttp")
 & $Gpp @Common -municode -mwindows "main.cpp" "repair_core.cpp" $AnchoredResourceObject "-Wl,--undefined=ZipRepairResourceAnchor" -o "dist\ZipRepairDesk.exe" -s @Libraries
 if (-not $?) { throw "Build step failed." }
 
 $outputs = @("dist\ZipRepairDesk.exe")
 if ($WithCli) { $outputs += "dist\ZipRepairDesk-CLI.exe" }
+
+foreach ($file in $outputs) { Unblock-File -Path $file -ErrorAction SilentlyContinue }
+if ($Sign) {
+  if (-not $CertThumbprint) {
+    throw "Pass -CertThumbprint <sha1> or set CODESIGN_THUMBPRINT to sign the build."
+  }
+  foreach ($file in $outputs) {
+    & (Join-Path $PSScriptRoot "sign.ps1") -Path $file -Thumbprint $CertThumbprint
+    if (-not $?) { throw "Signing step failed." }
+  }
+}
+
 Get-Item $outputs | Select-Object FullName, Length

@@ -25,13 +25,16 @@ The reason is simple. The player only reads the MP4 boxes at the front, while th
 - Output goes next to each source file, or into one folder you pick. Name clashes get a suffix; existing files are never overwritten.
 - Optional: strip extra data left after the end of the archive.
 - Light and dark themes, Chinese and English interfaces. The first launch follows your system settings.
-- Native Win32, written in C++17. One executable, about 235 KB, with no runtime to install.
+- Multi-threaded batch processing with Low / Balanced / High presets that scale with the machine's logical processors (Low leaves headroom, Balanced uses half, High uses them all). A specific worker count can also be set from the command line.
+- Chunked parallel copy for large files, buffered metadata parsing and a faster CRC-32. Output space is reserved up front and memory stays bounded by thread count and chunk size.
+- Checks GitHub for a newer release on startup; the About dialog can check again on demand.
+- Native Win32, written in C++17. One executable, about 400 KB, with no runtime to install.
 
 ## How to use
 
 1. Run `ZipRepairDesk.exe`. No administrator rights needed.
 2. Drop files or folders into the window, or click **Add files**.
-3. Check that the items say **Ready**, then click **Start batch**.
+3. Check that the items say **Ready**, pick Low / Balanced / High under **Threads** if you want, then click **Start batch**.
 4. When it's done, click **Open output**.
 
 Plain videos, healthy ZIP files and detection-only formats show up as **Video**, **Nothing to do** or **Unsupported**. No extra copies are made for them.
@@ -59,7 +62,31 @@ You need a MinGW-w64 toolchain (`g++`, `windres`, `objcopy`); w64devkit works. R
 
 The output is `dist\ZipRepairDesk.exe`. Add `-WithCli` to build the command-line version as well.
 
-The compiler flags are `-Oz`, section garbage collection and static linking. The resource section is kept by an anchor symbol that `objcopy` adds; without it, `--gc-sections` would throw the section away.
+The compiler flags are `-O2`, section garbage collection and static linking. The resource section is kept by an anchor symbol that `objcopy` adds; without it, `--gc-sections` would throw the section away.
+
+## Threads and the command line
+
+The window and the CLI share the same presets, scaled to the machine's logical processors:
+
+| Preset | Allocation | Threads on a 64-logical-processor machine |
+| --- | --- | --- |
+| Low (`low`) | A quarter of the logical processors, at least 1 | 16 |
+| Balanced (`balanced`, default) | Half of the logical processors, at least 1 | 32 |
+| High (`high`) | All logical processors | 64 |
+
+The worker count is capped at 64. With many files each worker handles one file; when there are fewer files than threads, spare workers help copy large files in chunks (up to 4 copy workers per file, chunks of 256 KB to 1 MB). More than 4 copy workers per file gave little extra throughput in testing, so High mainly helps when processing several files at once.
+
+```powershell
+ZipRepairDesk-CLI.exe convert --thread-mode low  --output out big.mp4
+ZipRepairDesk-CLI.exe convert --thread-mode high --output out file1.mp4 file2.mp4
+ZipRepairDesk-CLI.exe convert --threads 8 --output out big.mp4   # explicit 1-64
+```
+
+The CLI defaults to Balanced; `--threads` takes precedence over `--thread-mode`. The chosen preset is stored in the user registry and reused on the next launch.
+
+## Update check
+
+The **Check updates** button at the top right of the main window and the one at the bottom of the About dialog both ask GitHub for the latest release. The app tries the GitHub API first and falls back to the public releases / tags Atom feeds when unauthenticated API requests are rate-limited. If the repository has not published any release or tag yet, the app says so instead of claiming to be the latest. The check runs on a background thread and does not block the window.
 
 ## Code signing and certificates
 

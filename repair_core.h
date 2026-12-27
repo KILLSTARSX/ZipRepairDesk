@@ -65,6 +65,9 @@ enum class Language { Chinese = 0, English = 1 };
 struct Options {
     std::wstring outputDirectory;
     bool trimTail = true;
+    // Remove the source file after the converted output has been verified.
+    // Only applies when a new archive was actually produced (Status::Success).
+    bool deleteSource = true;
     Language language = Language::Chinese;
     // 0 = automatic (see ThreadMode); 1..kMaxThreads = explicit worker count.
     unsigned threads = 0;

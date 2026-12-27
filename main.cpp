@@ -24,12 +24,13 @@ constexpr wchar_t kSettingsKey[] = L"Software\\KILL-STAR SX\\ZipRepairDesk";
 constexpr wchar_t kThemeValue[] = L"Theme";
 constexpr wchar_t kLanguageValue[] = L"Language";
 constexpr wchar_t kThreadsValue[] = L"Threads";
+constexpr wchar_t kDeleteSourceValue[] = L"DeleteSource";
 constexpr wchar_t kPersonalizeKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr wchar_t kRepoUrl[] = L"https://github.com/KILLSTARSX/ZipRepairDesk";
 constexpr wchar_t kRepoDisplay[] = L"github.com/KILLSTARSX/ZipRepairDesk";
 constexpr wchar_t kReleasesPageUrl[] = L"https://github.com/KILLSTARSX/ZipRepairDesk/releases/latest";
-constexpr wchar_t kAppVersion[] = L"2.3";
-constexpr wchar_t kUserAgent[] = L"ZipRepairDesk/2.3";
+constexpr wchar_t kAppVersion[] = L"2.4";
+constexpr wchar_t kUserAgent[] = L"ZipRepairDesk/2.4";
 constexpr UINT WM_APP_UPDATE_CHECK = WM_APP + 3;
 
 constexpr int IDC_ADD = 1001;
@@ -50,6 +51,7 @@ constexpr int IDC_ABOUT = 1016;
 constexpr int IDC_THREADS = 1017;
 constexpr int IDC_UPDATE = 1018;
 constexpr int IDC_DOWNLOAD = 1019;
+constexpr int IDC_DELETE_SOURCE = 1020;
 
 constexpr UINT WM_APP_UPDATE = WM_APP + 1;
 constexpr UINT WM_APP_FINISHED = WM_APP + 2;
@@ -365,6 +367,11 @@ private:
                 threadMode_ = static_cast<ziprepair::Options::ThreadMode>(storedThreads);
             }
         }
+        DWORD storedDelete = 1;
+        if (queryDword(HKEY_CURRENT_USER, kSettingsKey, kDeleteSourceValue, storedDelete)) {
+            deleteSourceEnabled_ = storedDelete != 0;
+            deleteTogglePos_ = deleteSourceEnabled_ ? 1.0f : 0.0f;
+        }
         palette_ = light_ ? kLightPalette : kDarkPalette;
     }
 
@@ -618,6 +625,8 @@ private:
                                     BS_OWNERDRAW | WS_TABSTOP, 828, 156, 88, 32, IDC_BROWSE);
         trimCheck_ = makeControl(WC_BUTTONW, tr(L"同时清理末尾的多余数据", L"Trim trailing data"),
                                  BS_OWNERDRAW | WS_TABSTOP, 42, 200, 340, 24, IDC_TRIM);
+        deleteCheck_ = makeControl(WC_BUTTONW, tr(L"成功后删除原文件，仅保留压缩包", L"Delete the original on success"),
+                                   BS_OWNERDRAW | WS_TABSTOP, 400, 200, 300, 24, IDC_DELETE_SOURCE);
         threadsButton_ = makeControl(WC_BUTTONW, threadButtonText().c_str(),
                                      BS_OWNERDRAW | WS_TABSTOP, 0, 194, 190, 30, IDC_THREADS);
 
@@ -668,7 +677,7 @@ private:
         updateButton_ = makeControl(WC_BUTTONW, tr(L"检查更新", L"Check updates"),
                                     BS_OWNERDRAW | WS_TABSTOP, 0, 28, 104, 34, IDC_UPDATE);
 
-        for (HWND control : {addButton_, removeButton_, clearButton_, browseButton_, trimCheck_,
+        for (HWND control : {addButton_, removeButton_, clearButton_, browseButton_, trimCheck_, deleteCheck_,
                              threadsButton_, openButton_, cancelButton_, startButton_, themeChip_,
                              languageChip_, aboutButton_, updateButton_}) {
             SetWindowSubclass(control, &App::hoverProc, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -737,10 +746,14 @@ private:
         const int outputX = margin + scale(84);
         MoveWindow(outputEdit_, outputX, scale(158),
                    std::max(scale(100), browseX - outputX - scale(12)), scale(30), TRUE);
-        MoveWindow(trimCheck_, margin + scale(18), scale(200), scale(340), scale(24), TRUE);
+        const int trimWidth = scale(340);
+        MoveWindow(trimCheck_, margin + scale(18), scale(200), trimWidth, scale(24), TRUE);
         const int threadsWidth = scale(196);
-        MoveWindow(threadsButton_, width - margin - scale(18) - threadsWidth, scale(194),
-                   threadsWidth, scale(30), TRUE);
+        const int threadsX = width - margin - scale(18) - threadsWidth;
+        MoveWindow(threadsButton_, threadsX, scale(194), threadsWidth, scale(30), TRUE);
+        const int deleteX = margin + scale(18) + trimWidth + scale(20);
+        const int deleteWidth = std::max(scale(120), threadsX - deleteX - scale(12));
+        MoveWindow(deleteCheck_, deleteX, scale(200), deleteWidth, scale(24), TRUE);
 
         const int listY = scale(282);
         const int listHeight = std::max(scale(100), height - listY - scale(142));
@@ -775,6 +788,7 @@ private:
         EnableWindow(outputEdit_, !working_);
         EnableWindow(browseButton_, !working_);
         EnableWindow(trimCheck_, !working_);
+        EnableWindow(deleteCheck_, !working_);
         EnableWindow(threadsButton_, !working_);
         EnableWindow(updateButton_, true);
         EnableWindow(startButton_, !working_ && hasReadyItems());
@@ -1016,7 +1030,7 @@ private:
         items_.clear();
         ListView_DeleteAllItems(list_);
         SendMessageW(progress_, PBM_SETPOS, 0, 0);
-        setStatus(tr(L"准备就绪 · 源文件始终保持不变", L"Ready · source files are never modified"));
+        setStatus(tr(L"准备就绪", L"Ready"));
         updateButtons();
     }
 
@@ -1027,6 +1041,7 @@ private:
         ziprepair::Options options;
         options.outputDirectory = output.data();
         options.trimTail = trimEnabled_;
+        options.deleteSource = deleteSourceEnabled_;
         options.language = coreLanguage();
         options.threads = 0;
         options.threadMode = threadMode_;
@@ -1295,6 +1310,10 @@ private:
                     self->stepToggle();
                     return 0;
                 }
+                if (self && wParam == kToggleTimer && hwnd == self->deleteCheck_) {
+                    self->stepDeleteToggle();
+                    return 0;
+                }
                 break;
             case WM_NCDESTROY:
                 if (self) self->forgetHover(hwnd);
@@ -1321,6 +1340,24 @@ private:
         if (togglePos_ > target) togglePos_ = std::max(target, togglePos_ - 0.2f);
         InvalidateRect(trimCheck_, nullptr, FALSE);
         if (togglePos_ == target) KillTimer(trimCheck_, kToggleTimer);
+    }
+
+    void toggleDeleteSource() {
+        deleteSourceEnabled_ = !deleteSourceEnabled_;
+        storeDword(kDeleteSourceValue, deleteSourceEnabled_ ? 1 : 0);
+        if (deleteCheck_) {
+            SetTimer(deleteCheck_, kToggleTimer, 16, nullptr);
+            InvalidateRect(deleteCheck_, nullptr, FALSE);
+        }
+    }
+
+    void stepDeleteToggle() {
+        if (!deleteCheck_) return;
+        const float target = deleteSourceEnabled_ ? 1.0f : 0.0f;
+        if (deleteTogglePos_ < target) deleteTogglePos_ = std::min(target, deleteTogglePos_ + 0.2f);
+        if (deleteTogglePos_ > target) deleteTogglePos_ = std::max(target, deleteTogglePos_ - 0.2f);
+        InvalidateRect(deleteCheck_, nullptr, FALSE);
+        if (deleteTogglePos_ == target) KillTimer(deleteCheck_, kToggleTimer);
     }
 
     bool edgeRunsElevated() const {
@@ -1872,7 +1909,7 @@ private:
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    void drawToggle(const DRAWITEMSTRUCT& draw) {
+    void drawToggle(const DRAWITEMSTRUCT& draw, float position, const wchar_t* labelText) {
         const bool enabled = (draw.itemState & ODS_DISABLED) == 0;
         const RECT rect = draw.rcItem;
         FillRect(draw.hDC, const_cast<LPRECT>(&draw.rcItem), cardBrush_);
@@ -1880,7 +1917,7 @@ private:
         const int trackWidth = scale(38);
         RECT track{rect.left, rect.top + (rect.bottom - rect.top - trackHeight) / 2,
                    rect.left + trackWidth, rect.top + (rect.bottom - rect.top + trackHeight) / 2};
-        const COLORREF trackColor = enabled ? blendColor(palette_.trackOff, palette_.accent, togglePos_)
+        const COLORREF trackColor = enabled ? blendColor(palette_.trackOff, palette_.accent, position)
                                             : palette_.trackOff;
         HBRUSH brush = CreateSolidBrush(trackColor);
         HPEN pen = CreatePen(PS_SOLID, 1, trackColor);
@@ -1896,7 +1933,7 @@ private:
         const int pad = scale(2);
         const int knobSize = trackHeight - pad * 2;
         const int travel = trackWidth - pad * 2 - knobSize;
-        const int knobLeft = track.left + pad + static_cast<int>(static_cast<float>(travel) * togglePos_ + 0.5f);
+        const int knobLeft = track.left + pad + static_cast<int>(static_cast<float>(travel) * position + 0.5f);
         RECT knob{knobLeft, track.top + pad, knobLeft + knobSize, track.top + pad + knobSize};
         brush = CreateSolidBrush(RGB(255, 255, 255));
         pen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
@@ -1912,7 +1949,7 @@ private:
         SetTextColor(draw.hDC, enabled ? palette_.text : palette_.muted);
         SelectObject(draw.hDC, uiFont_);
         RECT label{track.right + scale(10), rect.top, rect.right, rect.bottom};
-        DrawTextW(draw.hDC, tr(L"同时清理末尾的多余数据", L"Trim trailing data"), -1, &label,
+        DrawTextW(draw.hDC, labelText, -1, &label,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         if ((draw.itemState & ODS_FOCUS) && enabled) {
             RECT focus = label;
@@ -2066,11 +2103,11 @@ private:
         InvalidateRect(outputEdit_, nullptr, TRUE);
         SetWindowTextW(browseButton_, tr(L"浏览…", L"Browse…"));
         SetWindowTextW(trimCheck_, tr(L"同时清理末尾的多余数据", L"Trim trailing data"));
+        SetWindowTextW(deleteCheck_, tr(L"成功后删除原文件，仅保留压缩包", L"Delete the original on success"));
         SetWindowTextW(threadsButton_, threadButtonText().c_str());
         SetWindowTextW(updateButton_, updateState_ == UpdateState::Available
             ? tr(L"有新版本", L"Update available") : tr(L"检查更新", L"Check updates"));
-        SetWindowTextW(status_, tr(L"准备就绪 · 源文件始终保持不变",
-                                  L"Ready · source files are never modified"));
+        SetWindowTextW(status_, tr(L"准备就绪", L"Ready"));
         SetWindowTextW(openButton_, tr(L"打开输出位置", L"Open output"));
         SetWindowTextW(cancelButton_, tr(L"取消", L"Cancel"));
         SetWindowTextW(startButton_, tr(L"开始批量转换", L"Start batch"));
@@ -2105,7 +2142,8 @@ private:
 
     std::wstring aboutLogText() const {
         if (english()) {
-            return L"2.3  Multi-threaded batch processing (up to 64 threads) and chunked large-file copy\n"
+            return L"2.4  Delete the original after a verified conversion and keep only the archive (toggle in the main window)\n"
+                   L"2.3  Multi-threaded batch processing (up to 64 threads) and chunked large-file copy\n"
                    L"      Buffered metadata parsing, faster CRC-32, preallocated output, memory trimming\n"
                    L"      Check for updates from the main window and the About dialog\n"
                    L"2.2  Hover and toggle animations · link hover style\n"
@@ -2116,7 +2154,8 @@ private:
                    L"2.0  RAR / 7Z repair · video detection · redesigned UI\n"
                    L"1.0  First release: repair MP4-prefixed ZIP";
         }
-        return L"2.3  多线程批量处理（最高 64 线程）· 大文件分块并行复制\n"
+        return L"2.4  转换并校验成功后默认删除原文件，只保留切出的压缩包（可在主窗口关闭）\n"
+               L"2.3  多线程批量处理（最高 64 线程）· 大文件分块并行复制\n"
                L"      元数据缓冲读取 · 更快的 CRC-32 · 预分配输出 · 内存回收\n"
                L"      主窗口与关于窗口新增检查更新\n"
                L"2.2  悬停与开关动画 · 链接悬停样式\n"
@@ -2133,8 +2172,8 @@ private:
         aboutTitle_ = makeAboutControl(WC_STATICW, windowTitle(), SS_LEFT,
                                        32, 22, 544, 34);
         SendMessageW(aboutTitle_, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont_), TRUE);
-        aboutVersion_ = makeAboutControl(WC_STATICW, tr(L"版本 2.3 · Apache 2.0 许可",
-                                                        L"Version 2.3 · Apache License 2.0"),
+        aboutVersion_ = makeAboutControl(WC_STATICW, tr(L"版本 2.4 · Apache 2.0 许可",
+                                                        L"Version 2.4 · Apache License 2.0"),
                                          SS_LEFT, 34, 60, 544, 22);
         aboutLogTitle_ = makeAboutControl(WC_STATICW, tr(L"更新日志", L"Changelog"), SS_LEFT,
                                           34, 96, 544, 24);
@@ -2160,8 +2199,8 @@ private:
     void updateAboutTexts() {
         if (!about_) return;
         SetWindowTextW(about_, tr(L"关于 · 伪装压缩包修复器", L"About · Disguised Archive Repairer"));
-        SetWindowTextW(aboutVersion_, tr(L"版本 2.3 · Apache 2.0 许可",
-                                         L"Version 2.3 · Apache License 2.0"));
+        SetWindowTextW(aboutVersion_, tr(L"版本 2.4 · Apache 2.0 许可",
+                                         L"Version 2.4 · Apache License 2.0"));
         SetWindowTextW(aboutLogTitle_, tr(L"更新日志", L"Changelog"));
         SetWindowTextW(aboutLog_, aboutLogText().c_str());
         SetWindowTextW(aboutTitle_, windowTitle());
@@ -2379,7 +2418,11 @@ private:
             case WM_DRAWITEM: {
                 const auto* draw = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
                 if (draw->CtlID == IDC_TRIM) {
-                    drawToggle(*draw);
+                    drawToggle(*draw, togglePos_, tr(L"同时清理末尾的多余数据", L"Trim trailing data"));
+                    return TRUE;
+                }
+                if (draw->CtlID == IDC_DELETE_SOURCE) {
+                    drawToggle(*draw, deleteTogglePos_, tr(L"成功后删除原文件，仅保留压缩包", L"Delete the original on success"));
                     return TRUE;
                 }
                 if (draw->CtlID == IDC_THEME || draw->CtlID == IDC_LANGUAGE ||
@@ -2405,6 +2448,9 @@ private:
                     case IDC_BROWSE: chooseOutputDirectory(); return 0;
                     case IDC_TRIM:
                         toggleTrim();
+                        return 0;
+                    case IDC_DELETE_SOURCE:
+                        toggleDeleteSource();
                         return 0;
                     case IDC_THREADS:
                         showThreadMenu();
@@ -2518,6 +2564,7 @@ private:
     bool working_ = false;
     bool closeWhenDone_ = false;
     bool trimEnabled_ = true;
+    bool deleteSourceEnabled_ = true;
     bool light_ = false;
     UiLanguage language_ = UiLanguage::Chinese;
     Palette palette_ = kDarkPalette;
@@ -2537,6 +2584,7 @@ private:
     HWND outputEdit_ = nullptr;
     HWND browseButton_ = nullptr;
     HWND trimCheck_ = nullptr;
+    HWND deleteCheck_ = nullptr;
     HWND threadsButton_ = nullptr;
     HWND list_ = nullptr;
     HWND listHeader_ = nullptr;
@@ -2561,6 +2609,7 @@ private:
     HWND aboutClose_ = nullptr;
     bool aboutLinkHover_ = false;
     float togglePos_ = 1.0f;
+    float deleteTogglePos_ = 1.0f;
     std::vector<HoverState> hoverStates_;
 
     UpdateState updateState_ = UpdateState::Idle;

@@ -137,6 +137,14 @@ public:
         return bytes == 0 || read(offset, output.data(), bytes);
     }
 
+    void close() {
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+        size_ = 0;
+    }
+
 private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
     uint64_t size_ = 0;
@@ -1455,6 +1463,17 @@ Result convert(const std::wstring& path, const Options& options,
     } else {
         result.message = L"转换完成；切除前缀 " + std::to_wstring(sourcePrefix) + L" 字节";
         if (trimmed) result.message += L"，清理尾部 " + std::to_wstring(trimmed) + L" 字节";
+    }
+    if (options.deleteSource) {
+        // The new archive has been written, closed and verified above. Only now is it
+        // safe to remove the original container; failures keep the source untouched.
+        reader.close();
+        if (DeleteFileW(nativePath(path).c_str())) {
+            result.message += english ? L"; source file removed" : L"；已删除源文件";
+        } else {
+            result.message += english ? L"; the source file could not be removed"
+                                      : L"；但源文件未能删除";
+        }
     }
     return result;
 }

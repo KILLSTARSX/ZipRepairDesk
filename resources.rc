@@ -19,12 +19,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "KILL-STAR SX"
       VALUE "FileDescription", "Disguised ZIP Repair Desk"
-      VALUE "FileVersion", "2.3.0.0"
+      VALUE "FileVersion", "2.4.0.0"
       VALUE "InternalName", "ZipRepairDesk"
       VALUE "LegalCopyright", "KILL-STAR SX"
       VALUE "OriginalFilename", "ZipRepairDesk.exe"
       VALUE "ProductName", "Zip Repair Desk"
-      VALUE "ProductVersion", "2.3"
+      VALUE "ProductVersion", "2.4"
     END
   END
   BLOCK "VarFileInfo"

@@ -29,6 +29,14 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def check_archive(output, comment=b"native-core-test"):
+    with zipfile.ZipFile(output) as archive:
+        assert archive.testzip() is None
+        assert archive.read("目录/你好.txt") == ("批量修复测试\n" * 1000).encode()
+        assert archive.read("data.bin") == bytes(range(256)) * 100
+        assert archive.comment == comment
+
+
 def main():
     if not CLI.is_file():
         raise SystemExit(f"缺少 {CLI}，先运行 powershell -ExecutionPolicy Bypass -File build.ps1")
@@ -69,17 +77,15 @@ def main():
     assert f"ZIP 起点: {len(mp4)}" in text
     assert "条目: 目录/你好.txt" in text
     assert f"尾部: {len(tail)}" in text
-    run("convert", "--output", OUTPUT, prefixed, zip64_sample, trailed)
+
+    # --keep-source: 转换后源文件保持不变。
+    run("convert", "--output", OUTPUT, "--keep-source", prefixed, zip64_sample, trailed)
     outputs = sorted(OUTPUT.glob("*.zip"))
     assert len(outputs) == 3, outputs
     for output in outputs:
-        with zipfile.ZipFile(output) as archive:
-            assert archive.testzip() is None
-            assert archive.read("目录/你好.txt") == ("批量修复测试\n" * 1000).encode()
-            assert archive.read("data.bin") == bytes(range(256)) * 100
-            assert archive.comment == b"native-core-test"
+        check_archive(output)
     assert (OUTPUT / "带尾部_已修复.zip").stat().st_size == len(original)
-    run("convert", "--output", OUTPUT, prefixed)
+    run("convert", "--output", OUTPUT, "--keep-source", prefixed)
     assert (OUTPUT / "伪装样本_已修复_2.zip").is_file()
     healthy_output = run("convert", "--output", OUTPUT, healthy)
     assert "无需转换" in healthy_output
@@ -87,7 +93,27 @@ def main():
     run("inspect", invalid, expected=1)
     after = {path: digest(path) for path in before}
     assert before == after, "源文件发生变化"
-    print("PASS: inspect / batch convert / ZIP64 / trim / unique name / CRC / source immutability")
+
+    # 默认行为：转换并校验成功后删除原文件，只保留切出的压缩包。
+    doomed = FIXTURES / "待删除样本.mp4"
+    doomed.write_bytes(mp4 + original)
+    doomed_healthy = FIXTURES / "正常副本.zip"
+    doomed_healthy.write_bytes(original)
+    doomed_broken = FIXTURES / "坏样本.mp4"
+    doomed_broken.write_bytes(b"not an archive" * 100)
+    text = run("convert", "--output", OUTPUT, doomed)
+    assert "已删除源文件" in text, text
+    assert not doomed.exists(), "成功转换后源文件应被删除"
+    deleted_output = OUTPUT / "待删除样本_已修复.zip"
+    assert deleted_output.is_file()
+    check_archive(deleted_output)
+    # 无需转换或转换失败时不能删除源文件。
+    text = run("convert", "--output", OUTPUT, doomed_healthy)
+    assert "无需转换" in text
+    assert doomed_healthy.is_file(), "无需转换的文件不应被删除"
+    run("convert", "--output", OUTPUT, doomed_broken, expected=1)
+    assert doomed_broken.is_file(), "转换失败时不应删除源文件"
+    print("PASS: inspect / batch convert / ZIP64 / trim / unique name / CRC / keep-source / delete-source")
     print(f"测试目录: {WORK}")
 
 

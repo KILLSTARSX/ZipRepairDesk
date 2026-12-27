@@ -4,7 +4,7 @@
 
 Some downloads have a ZIP, RAR or 7Z archive tacked onto the end of an MP4 while keeping the `.mp4` extension. Your player plays it fine; your archive tool says it isn't an archive.
 
-The reason is simple. The player only reads the MP4 boxes at the front, while the archive tool looks for an archive signature at the start of the file, and the two never meet. Zip Repair Desk follows the MP4 box structure to where the video really ends, cuts out the archive behind it and saves it as a file of its own. The source file is left untouched.
+The reason is simple. The player only reads the MP4 boxes at the front, while the archive tool looks for an archive signature at the start of the file, and the two never meet. Zip Repair Desk follows the MP4 box structure to where the video really ends, cuts out the archive behind it and saves it as a file of its own. Since 2.4, a verified conversion removes the original file by default so only the extracted archive remains; turn the switch off in the main window or pass `--keep-source` to keep it.
 
 ![English interface](preview-en.png)
 
@@ -23,6 +23,7 @@ The reason is simple. The player only reads the MP4 boxes at the front, while th
 
 - Drop in files or whole folders and process them as a batch in the background. You can cancel at any time.
 - Output goes next to each source file, or into one folder you pick. Name clashes get a suffix; existing files are never overwritten.
+- Keeps only the archive by default: after a verified conversion the original file (the video container included) is deleted. The switch in the main window turns this off.
 - Optional: strip extra data left after the end of the archive.
 - Light and dark themes, Chinese and English interfaces. The first launch follows your system settings.
 - Multi-threaded batch processing with Low / Balanced / High presets that scale with the machine's logical processors (Low leaves headroom, Balanced uses half, High uses them all). A specific worker count can also be set from the command line.
@@ -34,10 +35,10 @@ The reason is simple. The player only reads the MP4 boxes at the front, while th
 
 1. Run `ZipRepairDesk.exe`. No administrator rights needed.
 2. Drop files or folders into the window, or click **Add files**.
-3. Check that the items say **Ready**, pick Low / Balanced / High under **Threads** if you want, then click **Start batch**.
+3. Check that the items say **Ready**. **Delete the original on success** is on by default; turn it off if you want to keep the source files. Pick Low / Balanced / High under **Threads** if you want, then click **Start batch**.
 4. When it's done, click **Open output**.
 
-Plain videos, healthy ZIP files and detection-only formats show up as **Video**, **Nothing to do** or **Unsupported**. No extra copies are made for them.
+Plain videos, healthy ZIP files and detection-only formats show up as **Video**, **Nothing to do** or **Unsupported**. No extra copies are made for them. The original is deleted only when a new archive was actually produced and passed verification; untouched archives, plain videos, failed conversions and cancelled files are always kept.
 
 ### Security warning after downloading
 
@@ -80,7 +81,10 @@ The worker count is capped at 64. With many files each worker handles one file; 
 ZipRepairDesk-CLI.exe convert --thread-mode low  --output out big.mp4
 ZipRepairDesk-CLI.exe convert --thread-mode high --output out file1.mp4 file2.mp4
 ZipRepairDesk-CLI.exe convert --threads 8 --output out big.mp4   # explicit 1-64
+ZipRepairDesk-CLI.exe convert --keep-source --output out big.mp4 # keep the original
 ```
+
+The CLI also removes the original after a successful conversion by default and keeps only the extracted archive; add `--keep-source` to keep the original.
 
 The CLI defaults to Balanced; `--threads` takes precedence over `--thread-mode`. The chosen preset is stored in the user registry and reused on the next launch.
 

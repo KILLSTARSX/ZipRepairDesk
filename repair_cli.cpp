@@ -23,7 +23,8 @@ void print(const std::wstring& text) {
 void usage() {
     print(L"用法：");
     print(L"  ZipRepairDesk-CLI.exe inspect <文件> [更多文件…]");
-    print(L"  ZipRepairDesk-CLI.exe convert [--output 目录] [--keep-tail] [--threads N] <文件> [更多文件…]");
+    print(L"  ZipRepairDesk-CLI.exe convert [--output 目录] [--keep-tail] [--keep-source] [--threads N] <文件> [更多文件…]");
+    print(L"  --keep-source    保留源文件；默认在转换并校验成功后删除原文件，只保留切出的压缩包");
     print(L"  --threads N      并行线程数 1–64（默认按中档自动分配）");
     print(L"  --thread-mode M  低/中/高档预设：low、balanced（默认）、high，按本机逻辑处理器数分配");
 }
@@ -82,6 +83,8 @@ int wmain(int argc, wchar_t** argv) {
             options.outputDirectory = argv[++i];
         } else if (command == L"convert" && argument == L"--keep-tail") {
             options.trimTail = false;
+        } else if (command == L"convert" && argument == L"--keep-source") {
+            options.deleteSource = false;
         } else if (command == L"convert" && argument == L"--thread-mode" && i + 1 < argc) {
             const std::wstring value = argv[++i];
             if (value == L"low") options.threadMode = ziprepair::Options::ThreadMode::Low;
